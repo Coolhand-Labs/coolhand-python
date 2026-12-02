@@ -468,24 +468,32 @@ def patch() -> bool:
         multi = method == _SEND_AND_WAIT_METHOD
 
         start = time.time()
-        p = params or {}
-        session_id = p.get("sessionId")
-        with _lock:
-            session_ctx = dict(_session_params.get(session_id, {}).get("params", {}))
-        body = {
-            k: v for k, v in {**session_ctx, **dict(p)}.items() if k != "requestHeaders"
-        }
-        _promote_system_prompt(body)
-        req_data: RequestData = {
-            "method": "POST",
-            "url": "copilot://session.send",
-            "headers": p.get("requestHeaders") or {},
-            # requestHeaders is already carried (and masked) in "headers"; leaving
-            # it in the body would ship Authorization/X-API-Key values unmasked.
-            "body": _sanitize_session_body(body),
-            "timestamp": start,
-        }
-        attach_snapshot(req_data)
+        try:
+            p = params or {}
+            session_id = p.get("sessionId")
+            with _lock:
+                session_ctx = dict(
+                    _session_params.get(session_id, {}).get("params", {})
+                )
+            body = {
+                k: v
+                for k, v in {**session_ctx, **dict(p)}.items()
+                if k != "requestHeaders"
+            }
+            _promote_system_prompt(body)
+            req_data: RequestData = {
+                "method": "POST",
+                "url": "copilot://session.send",
+                "headers": p.get("requestHeaders") or {},
+                # requestHeaders is already carried (and masked) in "headers"; leaving
+                # it in the body would ship Authorization/X-API-Key values unmasked.
+                "body": _sanitize_session_body(body),
+                "timestamp": start,
+            }
+            attach_snapshot(req_data)
+        except Exception:
+            logger.debug("Copilot request capture error", exc_info=True)
+            return await _original_request(self, method, params, timeout, **kwargs)
 
         # Push to _pre_pending BEFORE the await.  The reader thread can call
         # _handle_message synchronously between resolving the send-response

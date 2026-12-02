@@ -1,9 +1,10 @@
 """Tests for coolhand.copilot_interceptor module."""
 
+import asyncio
 import sys
 import time
 import types
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -144,6 +145,51 @@ def reset_copilot_interceptor():
 @pytest.fixture
 def handler():
     return MagicMock()
+
+
+@pytest.mark.parametrize("method", ["session.send", "session.sendAndWait"])
+@pytest.mark.parametrize("failure", ["attach_snapshot", "_sanitize_session_body"])
+@pytest.mark.parametrize("error_type", [None, OSError, asyncio.CancelledError])
+@pytest.mark.asyncio
+async def test_preamble_failure_bypasses_capture(
+    monkeypatch, handler, method, failure, error_type
+):
+    from coolhand import copilot_interceptor
+
+    cls = _inject_fake_sdk()
+    copilot_interceptor.set_handler(handler)
+    copilot_interceptor.patch()
+    result = {"messageId": "msg-001"}
+    error = error_type("provider failed") if error_type else None
+    original = AsyncMock(return_value=result, side_effect=error)
+    monkeypatch.setattr(copilot_interceptor, "_original_request", original)
+    params = {"sessionId": "s1", "prompt": "hello"}
+    client = cls()
+    callback = MagicMock()
+    with monkeypatch.context() as preparation:
+        preparation.setattr(
+            copilot_interceptor, failure, MagicMock(side_effect=ValueError("capture"))
+        )
+        if error_type:
+            with pytest.raises(error_type) as raised:
+                await client.request(method, params, 42, on_response_inline=callback)
+            assert raised.value is error
+        else:
+            assert (
+                await client.request(method, params, 42, on_response_inline=callback)
+                is result
+            )
+    original.assert_awaited_once_with(
+        client, method, params, 42, on_response_inline=callback
+    )
+    handler.assert_not_called()
+    assert copilot_interceptor._pre_pending == {}
+
+    # Failure must not leave a pending record that could consume a later turn.
+    original.side_effect = None
+    await client.request("session.send", params)
+    assert len(copilot_interceptor._pre_pending["s1"]) == 1
+    copilot_interceptor.unpatch()
 
 
 # ---------------------------------------------------------------------------

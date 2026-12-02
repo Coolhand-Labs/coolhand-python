@@ -940,14 +940,19 @@ def _make_patched_send(get_original: Callable[[], Callable]) -> Callable:
         response_received = False
 
         try:
-            req_data = {
-                "method": request.method,
-                "url": url,
-                "headers": dict(request.headers),
-                "body": _read_request_body(request),
-                "timestamp": start,
-            }
-            attach_snapshot(req_data)
+            try:
+                req_data = {
+                    "method": request.method,
+                    "url": url,
+                    "headers": dict(request.headers),
+                    "body": _read_request_body(request),
+                    "timestamp": start,
+                }
+                attach_snapshot(req_data)
+            except Exception:
+                logger.debug("Request capture error", exc_info=True)
+                req_data = None
+                return get_original()(self, request, **kwargs)
             response = get_original()(self, request, **kwargs)
             response_received = True
             duration = time.time() - start
@@ -1007,14 +1012,19 @@ def _make_patched_async_send(get_original: Callable[[], Callable]) -> Callable:
         response_received = False
 
         try:
-            req_data = {
-                "method": request.method,
-                "url": url,
-                "headers": dict(request.headers),
-                "body": _read_request_body(request),
-                "timestamp": start,
-            }
-            attach_snapshot(req_data)
+            try:
+                req_data = {
+                    "method": request.method,
+                    "url": url,
+                    "headers": dict(request.headers),
+                    "body": _read_request_body(request),
+                    "timestamp": start,
+                }
+                attach_snapshot(req_data)
+            except Exception:
+                logger.debug("Request capture error", exc_info=True)
+                req_data = None
+                return await get_original()(self, request, **kwargs)
             response = await get_original()(self, request, **kwargs)
             response_received = True
             duration = time.time() - start
@@ -1144,18 +1154,23 @@ def _patch_locked() -> bool:
             response_received = False
 
             try:
-                body: str | bytes | None = request.body
-                if isinstance(body, bytes):
-                    body = body.decode("utf-8", errors="replace")
+                try:
+                    body: str | bytes | None = request.body
+                    if isinstance(body, bytes):
+                        body = body.decode("utf-8", errors="replace")
 
-                req_data = {
-                    "method": request.method or "",
-                    "url": url,
-                    "headers": dict(request.headers or {}),
-                    "body": body,
-                    "timestamp": start,
-                }
-                attach_snapshot(req_data)
+                    req_data = {
+                        "method": request.method or "",
+                        "url": url,
+                        "headers": dict(request.headers or {}),
+                        "body": body,
+                        "timestamp": start,
+                    }
+                    attach_snapshot(req_data)
+                except Exception:
+                    logger.debug("Request capture error", exc_info=True)
+                    req_data = None
+                    return send_original()(self, request, **kwargs)
                 response = send_original()(self, request, **kwargs)
                 response_received = True
                 duration = time.time() - start

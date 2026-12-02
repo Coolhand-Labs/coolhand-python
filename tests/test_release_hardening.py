@@ -604,6 +604,25 @@ class TestV0121FollowUps:
         assert len(_sanitize_error("e" * 5000)) == 1000
 
     @pytest.mark.parametrize(
+        "message",
+        [
+            "Illegal header value b'0123456789abcdef0123456789abcdef\\n'",
+            'Illegal header value b"AIzaSyD-abcdefghijklmnop\\n"',
+            "illegal header value 'plainvalue123'",
+        ],
+    )
+    def test_illegal_header_value_is_masked_in_error_text(
+        self, reset_global_instance, message
+    ):
+        from coolhand.client import _sanitize_error
+
+        out = _sanitize_error(message)
+        assert "[REDACTED]" in out
+        assert "0123456789abcdef" not in out
+        assert "AIzaSy" not in out
+        assert "plainvalue123" not in out
+
+    @pytest.mark.parametrize(
         "path",
         [
             "/v1/organization/admin_api_keys",

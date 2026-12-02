@@ -304,6 +304,10 @@ def _glob_host_match(pattern: str, host: str) -> bool:
     O(len(host) * len(pattern)) with no regex backtracking, however many
     ``*`` an entry has.
     """
+    # A DNS name is at most 253 characters, so anything longer cannot be a real host;
+    # bail out so a hostile URL cannot make the scan cost scale with its length.
+    if len(host) > 253:
+        return False
 
     def skip_stars(positions: set[int]) -> set[int]:
         out = set(positions)

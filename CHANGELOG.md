@@ -4,6 +4,25 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-01
+
+### Added
+- **Read the skills and recurring steps Coolhand detects in your agent sessions: `list_step_templates()` and `get_step_template()`.** New `StepTemplateService` (also exported from the package root and available on `Coolhand`) wraps `GET /api/v2/step_templates` and `GET /api/v2/step_templates/{id}` with the private API key. `list_step_templates` filters by `search` and `step_type` (`prompt_step` or `tool_step`) and pages with `page` / `per`; `include_metrics` adds run, turn, tool and efficiency figures to each row (the server caps `per` at 25 when it is set). `get_step_template` takes the integer id and returns metrics unless `include_metrics=False`. Errors raise `CoolhandAPIError` with `.status` (`401`, `404`, `422`, `504`). The response types (`StepTemplate`, `StepTemplateMetrics`, ...) are exported too. **Migration:** none, purely additive. See [Reading Step Templates](./docs/step-templates.md). (#238)
+- **`get_log(..., include_turn_metrics=True)` adds the per-turn breakdown of a captured agent session.** The result gains `turn_metrics`, one entry per user message, with no content, so it is still returned after the content scrub; it is `None` for a log that is not a captured session. The key is omitted unless requested. See [Reading Logs](./docs/logs.md). (#238)
+
+### Fixed
+- **A failure while preparing a request for capture can no longer fail the host application's LLM call (#280, thanks @mikemikimike).** Building the capture record (reading headers or the body, or the context snapshot) ran inside the interceptors without a guard of its own, so an exception there could surface from `httpx`, `httpx2`, `requests` or Copilot `session.send` / `session.sendAndWait` before the request reached the provider. The original request is now sent once, uncaptured, and the failure is logged at DEBUG. Responses, lazy streams, transport exceptions and cancellation pass through unchanged; a bypassed request is not counted by the interception counter and leaves the Copilot correlation queues untouched. `assert_interception_occurred` mentions this cause in its failure hint. **Migration:** none.
+
+### Security
+- **A key that fails header validation is no longer echoed into a captured `error`.** A credential loaded with a trailing newline (for example from an env file) makes h11 raise `Illegal header value b'<key>\\n'`, and that text, including the raw key for Azure `api-key` and `x-goog-api-key` style headers, was forwarded in the interaction's `error` field. The value after `Illegal header value` is now replaced with `[REDACTED]`. Found by the release red-team.
+- **Host glob matching ignores hosts longer than 253 characters.** No DNS name is that long, but the matcher's cost grows with host length (about 0.3 s for a 1 MB host against a default entry, seconds for a user pattern with many `*`). Such hosts now simply do not match. Found by the release red-team.
+
+### Internal
+- Dependency lock bumps: `certifi` 2026.10.23 → 2026.11.20 (#279) and `httpx` 0.28.1 → 0.29.0 (#278). Only `uv.lock` changed; the published package's `httpx>=0.20.0` requirement is unchanged.
+
+### Thanks
+- @mikemikimike for #280, which keeps your LLM calls working when capture preparation fails.
+
 ## [0.13.0] - 2026-11-25
 
 ### Added

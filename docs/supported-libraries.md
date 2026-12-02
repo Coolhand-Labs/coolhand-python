@@ -118,6 +118,7 @@ Deliberate limits:
 - Only bodies that parse as JSON are walked. A streamed (server-sent events) response, a form-encoded or other non-JSON body, or a JSON document stored inside a string field (such as a function call's `arguments`) is captured as is.
 - A body that is valid JSON but cannot be parsed or redacted (nested more than 100 levels below the top-level object, an integer over Python's 4300-digit limit, or any error during redaction) is replaced whole with `"[REDACTED: body could not be sanitized]"` rather than forwarded. The request your app sends is never changed.
 - When a request fails before any response arrives (a timeout, a reset connection, a refused connection), the exception text is sent as an `error` field next to `status_code: 0`. It is scrubbed first: URLs in it lose secret query parameters and userinfo, bearer tokens, `sk-` style keys and `key=value` credential pairs are masked, and it is cut to 1000 characters.
+- If building a request's capture record fails (reading headers or the body, or the context snapshot), the original request is sent once, uncaptured, and the failure is logged at DEBUG (`Request capture preparation failed`). The host call's response, lazy stream, exceptions and cancellation are unchanged; that request is simply not counted or logged. This covers httpx, httpx2, `requests` and the Copilot `session.send` / `session.sendAndWait` paths.
 
 ---
 

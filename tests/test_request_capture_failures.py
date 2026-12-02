@@ -1,6 +1,7 @@
 """Capture preparation must never prevent the provider request from being sent."""
 
 import asyncio
+import importlib
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -9,6 +10,14 @@ import requests
 from coolhand import httpx_interceptor as interceptor
 
 URL = "https://api.openai.com/v1/chat/completions"
+
+# Module globals holding each client's real ``send``, keyed by (module, is_async).
+ORIGINAL_SEND = {
+    ("httpx", False): "_original_send",
+    ("httpx", True): "_original_async_send",
+    ("httpx2", False): "_original_httpx2_send",
+    ("httpx2", True): "_original_httpx2_async_send",
+}
 
 
 @pytest.fixture(autouse=True)
@@ -41,7 +50,7 @@ def fail_preparation(monkeypatch, request, failure):
 async def test_httpx_preamble_failure_preserves_response(
     monkeypatch, client_module, async_send, stream, failure
 ):
-    module = __import__(client_module)
+    module = importlib.import_module(client_module)
     response = module.Response(
         200,
         content=b"data: ready\n\n",
@@ -56,9 +65,7 @@ async def test_httpx_preamble_failure_preserves_response(
         if async_send
         else MagicMock(return_value=response)
     )
-    name = "_original_" + ("httpx2_" if client_module == "httpx2" else "")
-    name += "async_send" if async_send else "send"
-    monkeypatch.setattr(interceptor, name, original)
+    monkeypatch.setattr(interceptor, ORIGINAL_SEND[client_module, async_send], original)
     with monkeypatch.context() as preparation:
         fail_preparation(preparation, request, failure)
         if async_send:
@@ -165,7 +172,7 @@ def test_requests_preamble_failure_preserves_transport(
 async def test_snapshot_failure_preserves_lazy_stream(
     monkeypatch, client_module, async_send
 ):
-    module = __import__(client_module)
+    module = importlib.import_module(client_module)
     closed = []
     sent = []
 
@@ -216,3 +223,19 @@ async def test_snapshot_failure_preserves_lazy_stream(
     assert closed == [True]
     handler.assert_not_called()
     assert not interceptor._intercepting.get()
+
+
+def test_bypassed_request_is_not_counted(monkeypatch):
+    import httpx
+
+    interceptor.set_handler(MagicMock())
+    interceptor.patch()
+    response = httpx.Response(200, content=b"ok")
+    monkeypatch.setattr(interceptor, "_original_send", MagicMock(return_value=response))
+    monkeypatch.setattr(
+        interceptor, "attach_snapshot", MagicMock(side_effect=ValueError)
+    )
+    before = interceptor.get_intercept_count()
+    with httpx.Client() as client:
+        client.send(httpx.Request("POST", URL))
+    assert interceptor.get_intercept_count() == before

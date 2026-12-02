@@ -58,6 +58,13 @@ _patch_lock = threading.RLock()
 _intercept_count_lock = threading.Lock()
 
 
+# Logged (DEBUG) when building a request's capture record fails. The wrappers then
+# send the request uncaptured and do not count it. The bypass call is made outside
+# the ``except`` so a provider error is not chained to the capture failure
+# ("during handling of the above exception...").
+_CAPTURE_SKIPPED_MSG = "Request capture preparation failed; sending uncaptured"
+
+
 def _record_interception() -> None:
     """Count one captured request. Called once per request, not per re-entry."""
     global _intercept_count
@@ -920,6 +927,41 @@ class _StreamCapture:
             self.install(prefix, wrap)
 
 
+def _build_httpx_request_data(request: Any, url: str, start: float) -> RequestData:
+    """Snapshot an httpx request for the handler.
+
+    May raise; callers guard it so a capture failure never fails the host call.
+    """
+    req_data: RequestData = {
+        "method": request.method,
+        "url": url,
+        "headers": dict(request.headers),
+        "body": _read_request_body(request),
+        "timestamp": start,
+    }
+    attach_snapshot(req_data)
+    return req_data
+
+
+def _build_requests_request_data(request: Any, url: str, start: float) -> RequestData:
+    """Snapshot a ``requests`` PreparedRequest for the handler.
+
+    May raise; callers guard it so a capture failure never fails the host call.
+    """
+    body: str | bytes | None = request.body
+    if isinstance(body, bytes):
+        body = body.decode("utf-8", errors="replace")
+    req_data: RequestData = {
+        "method": request.method or "",
+        "url": url,
+        "headers": dict(request.headers or {}),
+        "body": body,
+        "timestamp": start,
+    }
+    attach_snapshot(req_data)
+    return req_data
+
+
 def _make_patched_send(get_original: Callable[[], Callable]) -> Callable:
     """Build the sync ``send`` wrapper; ``get_original`` returns the real ``send``."""
 
@@ -934,20 +976,20 @@ def _make_patched_send(get_original: Callable[[], Callable]) -> Callable:
             return get_original()(self, request, **kwargs)
 
         token = _intercepting.set(True)
-        _record_interception()
         start = time.time()
         req_data: RequestData | None = None
         response_received = False
 
         try:
-            req_data = {
-                "method": request.method,
-                "url": url,
-                "headers": dict(request.headers),
-                "body": _read_request_body(request),
-                "timestamp": start,
-            }
-            attach_snapshot(req_data)
+            try:
+                req_data = _build_httpx_request_data(request, url, start)
+            except Exception:
+                logger.debug(_CAPTURE_SKIPPED_MSG, exc_info=True)
+            # Bypass outside the ``except``: see _CAPTURE_SKIPPED_MSG.
+            if req_data is None:
+                return get_original()(self, request, **kwargs)
+            # Counted only once capture is armed, so bypassed requests are not.
+            _record_interception()
             response = get_original()(self, request, **kwargs)
             response_received = True
             duration = time.time() - start
@@ -1001,20 +1043,20 @@ def _make_patched_async_send(get_original: Callable[[], Callable]) -> Callable:
             return await get_original()(self, request, **kwargs)
 
         token = _intercepting.set(True)
-        _record_interception()
         start = time.time()
         req_data: RequestData | None = None
         response_received = False
 
         try:
-            req_data = {
-                "method": request.method,
-                "url": url,
-                "headers": dict(request.headers),
-                "body": _read_request_body(request),
-                "timestamp": start,
-            }
-            attach_snapshot(req_data)
+            try:
+                req_data = _build_httpx_request_data(request, url, start)
+            except Exception:
+                logger.debug(_CAPTURE_SKIPPED_MSG, exc_info=True)
+            # Bypass outside the ``except``: see _CAPTURE_SKIPPED_MSG.
+            if req_data is None:
+                return await get_original()(self, request, **kwargs)
+            # Counted only once capture is armed, so bypassed requests are not.
+            _record_interception()
             response = await get_original()(self, request, **kwargs)
             response_received = True
             duration = time.time() - start
@@ -1138,24 +1180,19 @@ def _patch_locked() -> bool:
                 return send_original()(self, request, **kwargs)
 
             token = _intercepting.set(True)
-            _record_interception()
             start = time.time()
             req_data: RequestData | None = None
             response_received = False
 
             try:
-                body: str | bytes | None = request.body
-                if isinstance(body, bytes):
-                    body = body.decode("utf-8", errors="replace")
-
-                req_data = {
-                    "method": request.method or "",
-                    "url": url,
-                    "headers": dict(request.headers or {}),
-                    "body": body,
-                    "timestamp": start,
-                }
-                attach_snapshot(req_data)
+                try:
+                    req_data = _build_requests_request_data(request, url, start)
+                except Exception:
+                    logger.debug(_CAPTURE_SKIPPED_MSG, exc_info=True)
+                # Bypass outside the ``except``: see _CAPTURE_SKIPPED_MSG.
+                if req_data is None:
+                    return send_original()(self, request, **kwargs)
+                _record_interception()
                 response = send_original()(self, request, **kwargs)
                 response_received = True
                 duration = time.time() - start

@@ -100,6 +100,16 @@ class TestAssertInterceptionOccurred:
             httpx.Client().get(LLM_URL)
         assert_interception_occurred(before)
 
+    def test_fails_and_hints_when_capture_preparation_fails(self, patched, monkeypatch):
+        monkeypatch.setattr(
+            httpx_interceptor, "attach_snapshot", MagicMock(side_effect=ValueError)
+        )
+        before = capture_interception_snapshot()
+        # The request itself still succeeds; only capture is skipped.
+        assert httpx.Client().get(LLM_URL).status_code == 200
+        with pytest.raises(AssertionError, match="capture preparation failed"):
+            assert_interception_occurred(before)
+
     def test_fails_for_non_llm_url(self, patched):
         before = capture_interception_snapshot()
         httpx.Client().get(NON_LLM_URL)

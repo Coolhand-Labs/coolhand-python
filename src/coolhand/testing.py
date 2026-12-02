@@ -69,7 +69,10 @@ def assert_interception_occurred(
             "(was a Coolhand instance ever created?)."
         )
     reasons.append(
-        "Likely causes: a client captured a reference to httpx.Client.send / "
+        "Likely causes: request capture preparation failed and the request was "
+        "sent uncaptured (enable DEBUG logging and look for 'Request capture "
+        "preparation failed'); "
+        "a client captured a reference to httpx.Client.send / "
         "httpx2.Client.send / requests.Session.send before coolhand was imported; "
         "the request used a transport Coolhand does not patch (e.g. aiohttp, urllib3, "
         "http.client); or the URL is outside intercept_addresses, localhost, "

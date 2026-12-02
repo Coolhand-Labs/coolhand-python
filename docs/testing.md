@@ -29,6 +29,7 @@ The request must be one Coolhand would capture: an allow-listed host (see [Confi
 | Library uses a transport Coolhand does not patch (aiohttp, `urllib3`, `http.client`; see [Supported Libraries](./supported-libraries.md)) | Yes |
 | Monitoring not active (`stop_monitoring()` called, or never started) | Yes |
 | URL outside `intercept_addresses`, or matching `exclude_api_patterns` | Yes |
+| Building the request's capture record failed, so the request was sent uncaptured (enable DEBUG logging and look for `Request capture preparation failed`) | Yes |
 
 A client instance created before Coolhand was imported is **not** a bypass: it looks `send` up on the class at call time, so it is intercepted.
 

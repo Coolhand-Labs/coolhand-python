@@ -581,6 +581,11 @@ _ERROR_BEARER_RE = re.compile(
     r"\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE
 )
 _ERROR_KEY_RE = re.compile(r"\b(?:sk|pk|rk)-[A-Za-z0-9_-]{8,}")
+# h11 / httpx report a header value with illegal characters (typically a key with a
+# trailing newline) as ``Illegal header value b'<value>'``, echoing the credential.
+_ERROR_ILLEGAL_HEADER_RE = re.compile(
+    r"""(Illegal header value\s+)b?(?:"[^"]*"|'[^']*')""", re.IGNORECASE
+)
 # ``name=value``, ``name: value``, ``"name": "value"`` and ``name='value'`` for a
 # credential-looking name. The name part is length-bounded to keep matching linear.
 _ERROR_PAIR_RE = re.compile(
@@ -612,6 +617,7 @@ def _sanitize_error(error: str) -> str:
         text = _ERROR_URL_RE.sub(lambda m: _sanitize_url(m.group(0)), text)
         text = _ERROR_BEARER_RE.sub(lambda m: f"{m.group(1)} [REDACTED]", text)
         text = _ERROR_KEY_RE.sub("[REDACTED]", text)
+        text = _ERROR_ILLEGAL_HEADER_RE.sub(r"\1[REDACTED]", text)
         text = _ERROR_PAIR_RE.sub(_mask_error_pair, text)
         return text[:_MAX_ERROR_CHARS]
     except Exception:

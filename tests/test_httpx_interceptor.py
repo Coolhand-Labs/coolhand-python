@@ -1949,3 +1949,10 @@ class TestNewProviderSenderBehavior:
 
         set_exclude_api_patterns([])
         assert _should_capture_url(url) is True
+
+
+def test_glob_host_match_rejects_hosts_longer_than_a_dns_name():
+    from coolhand.httpx_interceptor import _glob_host_match
+
+    assert _glob_host_match("*.amazonaws.com", "bedrock-runtime.amazonaws.com")
+    assert not _glob_host_match("a*.example.com", "a" * 300 + ".example.com")

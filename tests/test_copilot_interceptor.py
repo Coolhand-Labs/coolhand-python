@@ -179,6 +179,7 @@ async def test_preamble_failure_bypasses_capture(
                         method, params, 42, on_response_inline=callback
                     )
                 assert raised.value is error
+                assert raised.value.__context__ is None
             else:
                 assert (
                     await client.request(

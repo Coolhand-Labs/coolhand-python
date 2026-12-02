@@ -98,36 +98,34 @@ async def test_httpx_preamble_failure_preserves_response(
     handler.assert_called_once()
 
 
+@pytest.mark.parametrize("client_module", ["httpx", "httpx2"])
 @pytest.mark.parametrize("async_send", [False, True])
 @pytest.mark.parametrize("error_type", [OSError, asyncio.CancelledError])
 @pytest.mark.asyncio
 async def test_httpx_preamble_failure_preserves_transport_error(
-    monkeypatch, async_send, error_type
+    monkeypatch, client_module, async_send, error_type
 ):
-    import httpx
-
+    module = importlib.import_module(client_module)
     error = error_type("provider failed")
     original = (
         AsyncMock(side_effect=error) if async_send else MagicMock(side_effect=error)
     )
     interceptor.set_handler(handler := MagicMock())
     interceptor.patch()
-    monkeypatch.setattr(
-        interceptor,
-        "_original_async_send" if async_send else "_original_send",
-        original,
-    )
+    monkeypatch.setattr(interceptor, ORIGINAL_SEND[client_module, async_send], original)
     monkeypatch.setattr(
         interceptor, "attach_snapshot", MagicMock(side_effect=ValueError)
     )
     with pytest.raises(error_type) as raised:
         if async_send:
-            async with httpx.AsyncClient() as client:
-                await client.send(httpx.Request("POST", URL))
+            async with module.AsyncClient() as client:
+                await client.send(module.Request("POST", URL))
         else:
-            with httpx.Client() as client:
-                client.send(httpx.Request("POST", URL))
+            with module.Client() as client:
+                client.send(module.Request("POST", URL))
     assert raised.value is error
+    # The provider error must not read as caused by the capture failure.
+    assert raised.value.__context__ is None
     original.assert_called_once()
     handler.assert_not_called()
     assert not interceptor._intercepting.get()
@@ -151,19 +149,27 @@ def test_requests_preamble_failure_preserves_transport(
     interceptor.set_handler(handler := MagicMock())
     interceptor.patch()
     monkeypatch.setattr(interceptor, "_original_requests_send", original)
-    fail_preparation(monkeypatch, request, failure)
-    with requests.Session() as session:
-        if transport_error:
-            with pytest.raises(OSError) as raised:
-                session.send(request, stream=stream)
-            assert raised.value is error
-        else:
-            result = session.send(request, stream=stream)
-            assert result is response
-            assert list(result.iter_content()) == [bytes([b]) for b in b"ready"]
+    with monkeypatch.context() as preparation:
+        fail_preparation(preparation, request, failure)
+        with requests.Session() as session:
+            if transport_error:
+                with pytest.raises(OSError) as raised:
+                    session.send(request, stream=stream)
+                assert raised.value is error
+                assert raised.value.__context__ is None
+            else:
+                result = session.send(request, stream=stream)
+                assert result is response
+                assert list(result.iter_content()) == [bytes([b]) for b in b"ready"]
     original.assert_called_once_with(session, request, stream=stream)
     handler.assert_not_called()
     assert not interceptor._intercepting.get()
+
+    # A failed preamble must not leave the next request's capture disabled.
+    if not transport_error:
+        with requests.Session() as session:
+            session.send(request, stream=stream)
+        handler.assert_called_once()
 
 
 @pytest.mark.parametrize("client_module", ["httpx", "httpx2"])
@@ -225,17 +231,44 @@ async def test_snapshot_failure_preserves_lazy_stream(
     assert not interceptor._intercepting.get()
 
 
-def test_bypassed_request_is_not_counted(monkeypatch):
+@pytest.mark.parametrize("kind", ["httpx", "httpx_async", "requests"])
+@pytest.mark.parametrize("preamble_fails", [True, False])
+@pytest.mark.asyncio
+async def test_intercept_count_only_counts_armed_captures(
+    monkeypatch, kind, preamble_fails
+):
     import httpx
 
     interceptor.set_handler(MagicMock())
     interceptor.patch()
-    response = httpx.Response(200, content=b"ok")
-    monkeypatch.setattr(interceptor, "_original_send", MagicMock(return_value=response))
-    monkeypatch.setattr(
-        interceptor, "attach_snapshot", MagicMock(side_effect=ValueError)
-    )
+    if preamble_fails:
+        monkeypatch.setattr(
+            interceptor, "attach_snapshot", MagicMock(side_effect=ValueError)
+        )
     before = interceptor.get_intercept_count()
-    with httpx.Client() as client:
-        client.send(httpx.Request("POST", URL))
-    assert interceptor.get_intercept_count() == before
+    if kind == "requests":
+        response = requests.Response()
+        response.status_code = 200
+        response._content = b"ok"
+        response._content_consumed = True
+        monkeypatch.setattr(
+            interceptor, "_original_requests_send", MagicMock(return_value=response)
+        )
+        request = requests.Request("POST", URL, json={}).prepare()
+        with requests.Session() as session:
+            session.send(request)
+    elif kind == "httpx_async":
+        response = httpx.Response(200, content=b"ok")
+        monkeypatch.setattr(
+            interceptor, "_original_async_send", AsyncMock(return_value=response)
+        )
+        async with httpx.AsyncClient() as client:
+            await client.send(httpx.Request("POST", URL))
+    else:
+        response = httpx.Response(200, content=b"ok")
+        monkeypatch.setattr(
+            interceptor, "_original_send", MagicMock(return_value=response)
+        )
+        with httpx.Client() as client:
+            client.send(httpx.Request("POST", URL))
+    assert interceptor.get_intercept_count() - before == (0 if preamble_fails else 1)

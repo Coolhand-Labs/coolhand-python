@@ -468,6 +468,7 @@ def patch() -> bool:
         multi = method == _SEND_AND_WAIT_METHOD
 
         start = time.time()
+        req_data: RequestData | None = None
         try:
             p = params or {}
             session_id = p.get("sessionId")
@@ -481,7 +482,7 @@ def patch() -> bool:
                 if k != "requestHeaders"
             }
             _promote_system_prompt(body)
-            req_data: RequestData = {
+            req_data = {
                 "method": "POST",
                 "url": "copilot://session.send",
                 "headers": p.get("requestHeaders") or {},
@@ -492,7 +493,15 @@ def patch() -> bool:
             }
             attach_snapshot(req_data)
         except Exception:
-            logger.debug("Copilot request capture error", exc_info=True)
+            logger.debug(
+                "Copilot request capture preparation failed; sending uncaptured",
+                exc_info=True,
+            )
+            # Reset: may hold a partially built dict if attach_snapshot raised.
+            req_data = None
+        # Bypass outside the ``except`` so a provider error is not chained to the
+        # capture failure ("during handling of the above exception...").
+        if req_data is None:
             return await _original_request(self, method, params, timeout, **kwargs)
 
         # Push to _pre_pending BEFORE the await.  The reader thread can call

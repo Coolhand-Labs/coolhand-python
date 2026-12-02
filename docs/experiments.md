@@ -5,9 +5,9 @@ the API, and ones Squishling runs on live calls. Coolhand scores each one nightl
 `primary_metric` and records a verdict. The SDK covers three parts:
 
 - **Register, read and end** experiments with your **private** API key.
-- **The experiment service** (`Coolhand.experiments`): sends Squishling-style registrations,
-  exposures and endings in batches with the ingest (public) key, and checks whether an experiment
-  should still run (`experiment_status`).
+- **The experiment event service** (`Coolhand.experiments`): sends Squishling-style registrations,
+  exposures and endings in batches with the ingest (public) key. `experiment_status`, which also
+  works with the ingest key, checks whether an experiment should still run.
 - **Experiment tags** on captured logs, so an arm can be scored on the calls you tag with it.
 
 ## Register, read and end (private API key)
@@ -43,7 +43,7 @@ ch.update_experiment(experiment["id"], status="concluded")
 | `get_experiment(experiment_id)` | `GET /api/v2/experiments/{id}` | Adds `result` (the last evaluation) and `revisions`. |
 | `get_experiment_by_key(key)` | `GET /api/v2/experiments/by_key/{key}` | Each `/`-separated part of the key is URL-encoded on its own (`a#b/c` → `a%23b/c`). A key with an empty, `.` or `..` part (`a/`, `a//b`, `a/../b`) can't be put in that path, so it raises `ValueError` before sending. |
 | `register_experiment(*, key, name, evaluate_at, arms, ...)` | `POST /api/v2/experiments` | 2-10 `arms`, exactly one `champion`. Only the fields given are sent; a `datetime` (naive means UTC) is sent as ISO-8601 UTC. |
-| `update_experiment(experiment_id, *, ...)` | `PATCH /api/v2/experiments/{id}` | `name`, `hypothesis`, `primary_metric`, `evaluate_at`, or `status="concluded"`/`"cancelled"`. Only the fields given are sent. An ended test can't be reopened. |
+| `update_experiment(experiment_id, *, ...)` | `PATCH /api/v2/experiments/{id}` | `name`, `hypothesis`, `primary_metric`, `evaluate_at`, or `status="concluded"`/`"cancelled"`. Only the fields given are sent; with none, it raises `ValueError` before sending. An ended test can't be reopened. |
 
 The request bodies use the wire's field names (`evaluate_at`, `template_id`). Every method raises
 `CoolhandAPIError` with `.status` on a non-2xx response: `401` for a missing, invalid or public key,
@@ -54,9 +54,10 @@ the other services.
 An arm registered without a template is scored on tagged logs: send its `declared["experiment"]`
 value (on the arm in the response) as the experiment tag on its calls; see below.
 
-## The experiment service (ingest key)
+## The experiment event service (ingest key)
 
-`ch.experiments` takes Squishling's experiment events and sends them, unchanged, to
+`ch.experiments`, the experiment event service (not `ExperimentService`, which holds the
+private-key methods above), takes Squishling's experiment events and sends them, unchanged, to
 `POST /api/v2/experiment_events` with the key the SDK is configured with. The ingest key is enough.
 
 ```python
@@ -71,9 +72,10 @@ ch.flush()  # hands pending events to the background worker; shutdown() waits fo
   ever raises**. The event's `type` must match the method, and the event must be JSON-serializable
   (`datetime` values are sent as ISO-8601 UTC), or it is dropped with a warning. A later change to
   your dict is not sent.
-- Events go out on the same background worker as captured logs. Events queued while a batch is in
-  flight go out together: up to 500 per request, at most 50 of them registrations and endings (the
-  rest wait for the next request), and under the 10MB body limit.
+- Events go out on the same background worker as captured logs, one batch at a time and taking
+  turns with the logs waiting, so a slow experiment endpoint can't hold captured logs back. Events
+  queued while a batch is in flight go out together: up to 500 per request, at most 50 of them
+  registrations and endings (the rest wait for the next request), and under the 10MB body limit.
 - A network error, `429` or `5xx` is retried once after a second. The server dedupes exposures and
   endings and upserts registrations, so a resent batch is safe. Any other failure drops the batch
   and is logged as an error.

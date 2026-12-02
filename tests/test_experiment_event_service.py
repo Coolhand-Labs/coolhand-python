@@ -1,10 +1,9 @@
-"""Tests for the experiment service (`Coolhand.experiments`) and its delivery."""
+"""Tests for the experiment event service (`Coolhand.experiments`) and its delivery."""
 
 import json
 import logging
 import queue
 import threading
-from collections import deque
 from datetime import datetime, timezone
 from unittest.mock import MagicMock, patch
 from urllib.error import URLError
@@ -16,11 +15,12 @@ from coolhand import experiment_event_service as module
 from coolhand.experiment_event_service import (
     MAX_BATCH_BYTES,
     MAX_EVENTS_PER_BATCH,
+    MAX_REGISTRATIONS_AND_ENDINGS_PER_BATCH,
     ExperimentEventService,
+    PendingEvents,
     QueuedEvent,
     send_batch,
     serialize_event,
-    take_batch,
 )
 
 from .fake_transport import http_error
@@ -159,16 +159,16 @@ class TestSerializeEvent:
 
 class TestTakeBatch:
     def test_at_most_500_events_per_request(self):
-        pending = deque(queued() for _ in range(MAX_EVENTS_PER_BATCH + 1))
-        assert len(take_batch(pending)) == MAX_EVENTS_PER_BATCH
+        pending = PendingEvents(queued() for _ in range(MAX_EVENTS_PER_BATCH + 1))
+        assert len(pending.take_batch()) == MAX_EVENTS_PER_BATCH
         assert len(pending) == 1
 
     def test_registrations_and_endings_past_50_wait_in_order(self):
         capped = [queued(capped=True, label=f"r{i}") for i in range(52)]
         exposures = [queued(label=f"x{i}") for i in range(3)]
-        pending = deque([*capped, *exposures])
+        pending = PendingEvents([*capped, *exposures])
 
-        batch = take_batch(pending)
+        batch = pending.take_batch()
 
         assert [e.label for e in batch] == [
             *(f"r{i}" for i in range(50)),
@@ -177,16 +177,62 @@ class TestTakeBatch:
             "x2",
         ]
         assert [e.label for e in pending] == ["r50", "r51"]
-        assert [e.label for e in take_batch(pending)] == ["r50", "r51"]
+        assert [e.label for e in pending.take_batch()] == ["r50", "r51"]
 
     def test_body_stays_under_the_byte_limit(self):
         half = MAX_BATCH_BYTES // 2
-        pending = deque([queued(size=half), queued(size=half), queued(size=1)])
-        assert len(take_batch(pending)) == 1
+        pending = PendingEvents([queued(size=half), queued(size=half), queued(size=1)])
+        assert len(pending.take_batch()) == 1
         assert len(pending) == 2
 
+    def test_held_registrations_keep_their_place_among_exposures(self):
+        pending = PendingEvents(
+            [
+                queued(label="x0"),
+                *(queued(capped=True, label=f"r{i}") for i in range(52)),
+                queued(label="x1"),
+                queued(capped=True, label="r52"),
+                queued(label="x2"),
+            ]
+        )
+
+        batch = pending.take_batch()
+
+        assert [e.label for e in batch] == [
+            "x0",
+            *(f"r{i}" for i in range(50)),
+            "x1",
+            "x2",
+        ]
+        assert [e.label for e in pending] == ["r50", "r51", "r52"]
+
+    def test_held_registrations_are_not_scanned(self):
+        held = 10_000
+        pending = PendingEvents(
+            [
+                *(queued(capped=True) for _ in range(held)),
+                *(queued(label="x") for _ in range(3)),
+            ]
+        )
+        with patch.object(
+            PendingEvents, "_next", autospec=True, side_effect=PendingEvents._next
+        ) as step:
+            batch = pending.take_batch()
+
+        assert len(batch) == MAX_REGISTRATIONS_AND_ENDINGS_PER_BATCH + 3
+        assert step.call_count == len(batch) + 1
+        assert len(pending) == held - MAX_REGISTRATIONS_AND_ENDINGS_PER_BATCH
+
+    def test_iterates_in_the_order_queued(self):
+        labels = ["x0", "r0", "x1", "r1", "r2", "x2"]
+        pending = PendingEvents(
+            queued(capped=lbl[0] == "r", label=lbl) for lbl in labels
+        )
+        assert [e.label for e in pending] == labels
+        assert len(pending) == 6
+
     def test_empty_queue_is_an_empty_batch(self):
-        assert take_batch(deque()) == []
+        assert PendingEvents().take_batch() == []
 
 
 def send(batch, opener):
@@ -361,6 +407,43 @@ class TestClientDelivery:
             ["later-0", "later-1", "later-2"],
         ]
 
+    def test_a_log_queued_during_a_drain_goes_before_the_next_batch(self, opener):
+        started, release = threading.Event(), threading.Event()
+        urls = []
+
+        def record(request, **_kwargs):
+            urls.append(request.full_url.removeprefix(BASE_URL))
+            if len(urls) == 1:
+                started.set()
+                release.wait(5)
+            return response()
+
+        opener.side_effect = record
+        client = make_client(auto_submit=False)
+        service = ExperimentEventService(client)
+        for i in range(MAX_EVENTS_PER_BATCH + 1):
+            service.expose(exposure(f"c{i}"))
+
+        client.flush()
+        assert started.wait(5)
+        client.log_interaction(
+            {"method": "POST", "url": "https://api.openai.com/v1/x", "body": "{}"},
+            {"status_code": 200, "body": "{}"},
+        )
+        client.flush()
+        release.set()
+        client.shutdown()
+
+        assert urls == [
+            "/api/v2/experiment_events",
+            "/api/v2/llm_request_logs",
+            "/api/v2/experiment_events",
+        ]
+        assert [len(batch) for batch in sent_events(opener)] == [
+            MAX_EVENTS_PER_BATCH,
+            1,
+        ]
+
     def test_without_auto_submit_events_wait_for_flush(self, opener):
         client = make_client(auto_submit=False)
         ExperimentEventService(client).expose(exposure())
@@ -416,9 +499,48 @@ class TestClientDelivery:
         service.expose(exposure("a"))
         service.expose(exposure("b"))
         assert len(client._experiment_events) == 1
-        assert client._queued_bytes == client._experiment_events[0].bytes
+        assert client._queued_bytes == next(iter(client._experiment_events)).bytes
 
-    def test_events_are_sent_even_when_the_drain_could_not_be_scheduled(self, opener):
+    def test_queued_events_count_against_flushed_interactions(self, opener):
+        client = make_client(auto_submit=False, max_queued_bytes=1)
+        ExperimentEventService(client).expose(exposure())
+        event_bytes = client._queued_bytes
+        client.log_interaction(
+            {"method": "POST", "url": "https://api.openai.com/v1/x", "body": "{}"},
+            {"status_code": 200, "body": "{}"},
+        )
+        # No worker runs, so nothing drains the events before the interaction.
+        with patch.object(client, "_ensure_worker_locked", return_value=True):
+            assert client.flush() is False
+
+        assert client.get_stats()["logging"]["dropped_count"] == 1
+        assert len(client._experiment_events) == 1
+        assert client._queued_bytes == event_bytes
+        client.shutdown()
+
+    def test_interactions_awaiting_delivery_count_against_new_events(self, opener):
+        client = make_client(auto_submit=False, max_queued_bytes=1)
+        client.log_interaction(
+            {"method": "POST", "url": "https://api.openai.com/v1/x", "body": "{}"},
+            {"status_code": 200, "body": "{}"},
+        )
+        # No worker runs, so the interaction stays on the dispatch queue.
+        with patch.object(client, "_ensure_worker_locked", return_value=True):
+            assert client.flush() is True
+        interaction_bytes = client._queued_bytes
+        assert interaction_bytes > 0
+
+        ExperimentEventService(client).expose(exposure())
+
+        assert len(client._experiment_events) == 0
+        # Experiment events are never counted in dropped_count.
+        assert client.get_stats()["logging"]["dropped_count"] == 0
+        assert client._queued_bytes == interaction_bytes
+        client.shutdown()
+
+    def test_a_drain_that_could_not_be_scheduled_is_retried_on_the_next_flush(
+        self, opener
+    ):
         client = make_client(auto_submit=False)
         ExperimentEventService(client).expose(exposure())
         with patch.object(client._dispatch_queue, "put_nowait", side_effect=queue.Full):
@@ -428,12 +550,75 @@ class TestClientDelivery:
         client.shutdown()
         assert len(sent_events(opener)) == 1
 
+    def test_the_worker_sends_every_unscheduled_event_at_shutdown(self, opener):
+        client = make_client(auto_submit=False)
+        service = ExperimentEventService(client)
+        for i in range(MAX_EVENTS_PER_BATCH + 1):
+            service.expose(exposure(f"c{i}"))
+        assert client._ensure_worker() is True
+
+        with patch.object(client, "_schedule_experiment_drain"):
+            client.shutdown()
+
+        assert [len(batch) for batch in sent_events(opener)] == [
+            MAX_EVENTS_PER_BATCH,
+            1,
+        ]
+        assert not client._experiment_events
+        assert client._queued_bytes == 0
+
+    def test_pending_delivery_leaves_out_the_drain_marker(self, opener):
+        client = make_client(auto_submit=False)
+        ExperimentEventService(client).expose(exposure())
+        # No worker runs, so the drain marker stays on the dispatch queue.
+        with patch.object(client, "_ensure_worker_locked", return_value=True):
+            client.flush()
+        assert client._dispatch_queue.qsize() == 1
+        assert client.get_stats()["logging"]["pending_delivery"] == 0
+
+        client._dispatch_queue.put_nowait({"_weight": 0})
+        assert client.get_stats()["logging"]["pending_delivery"] == 1
+
+        client.shutdown()
+        assert client.get_stats()["logging"]["pending_delivery"] == 0
+        assert len(sent_events(opener)) == 1
+
+    def test_the_shutdown_drain_leaves_a_scheduled_marker_pending(self, opener):
+        client = make_client(auto_submit=False)
+        service = ExperimentEventService(client)
+        service.expose(exposure("a"))
+        # No worker runs, so the drain marker stays on the dispatch queue.
+        with patch.object(client, "_ensure_worker_locked", return_value=True):
+            client.flush()
+        assert client._experiment_drain_pending is True
+
+        client._deliver_experiment_events(drain_all=True)
+        assert client._experiment_drain_pending is True
+
+        service.expose(exposure("b"))
+        with patch.object(client, "_ensure_worker_locked", return_value=True):
+            client.flush()
+        assert client._dispatch_queue.qsize() == 1
+
+        client.shutdown()
+        assert [[e["call_id"] for e in batch] for batch in sent_events(opener)] == [
+            ["a"],
+            ["b"],
+        ]
+        assert client._experiment_drain_pending is False
+
     def test_a_forked_child_drops_the_parents_events(self, opener, monkeypatch):
         client = make_client(auto_submit=False)
         ExperimentEventService(client).expose(exposure())
+        client._queued_bytes = 1234
+        client._experiment_drain_pending = True
+        client._experiment_drain_queued = True
         monkeypatch.setattr(client, "_pid", -1)
         assert client._reset_after_fork() is True
         assert not client._experiment_events
+        assert client._queued_bytes == 0
+        assert client._experiment_drain_pending is False
+        assert client._experiment_drain_queued is False
 
 
 class TestCoolhandEntryPoint:

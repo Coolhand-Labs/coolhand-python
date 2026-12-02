@@ -1,4 +1,4 @@
-"""The experiment service: Squishling's experiment events, batched to Coolhand.
+"""The experiment event service: Squishling's experiment events, batched to Coolhand.
 
 `register`, `expose` and `ended` serialize an event and queue it on the client, whose
 background worker sends queued events to `POST /api/v2/experiment_events` with the key
@@ -7,25 +7,26 @@ dispatch queue, worker thread, byte budget, `flush()` and `atexit` shutdown; the
 queueing and draining live on `CoolhandClient`, and the batching and sending here.
 """
 
+import heapq
 import http.client
 import json
 import logging
 import time
 from collections import deque
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 from urllib.error import HTTPError, URLError
 from urllib.request import OpenerDirector, Request
 
-from ._read_service import _error_body, _mask_key, _timestamp_param
+from ._read_service import _error_body, _json_headers, _mask_key, _timestamp_param
 from .types import (
     ExperimentEndedEvent,
     ExperimentEventType,
     ExperimentExposureEvent,
     ExperimentRegisteredEvent,
 )
-from .version import __version__
 
 if TYPE_CHECKING:
     from .client import CoolhandClient
@@ -98,30 +99,61 @@ def serialize_event(expected: ExperimentEventType, event: Any) -> QueuedEvent | 
     )
 
 
-def take_batch(pending: "deque[QueuedEvent]") -> list[QueuedEvent]:
-    """Pop the next request's events off `pending`, in order.
+class PendingEvents:
+    """Queued events, in the order they were queued, kept in two deques.
 
-    Registrations and endings past the per-request cap stay at the front of `pending`
-    for the next request; the body is kept under `MAX_BATCH_BYTES`.
+    Registrations and endings wait apart from exposures so `take_batch()` can pass
+    over the ones held back by the per-request cap without scanning them.
     """
-    batch: list[QueuedEvent] = []
-    held: list[QueuedEvent] = []
-    size = _BATCH_ENVELOPE_BYTES
-    capped = 0
-    while pending and len(batch) < MAX_EVENTS_PER_BATCH:
-        event = pending[0]
-        if event.capped and capped >= MAX_REGISTRATIONS_AND_ENDINGS_PER_BATCH:
-            held.append(pending.popleft())
-            continue
-        added = event.bytes + (1 if batch else 0)
-        if batch and size + added > MAX_BATCH_BYTES:
-            break
-        pending.popleft()
-        size += added
-        capped += event.capped
-        batch.append(event)
-    pending.extendleft(reversed(held))
-    return batch
+
+    def __init__(self, events: Iterable[QueuedEvent] = ()) -> None:
+        self._capped: deque[tuple[int, QueuedEvent]] = deque()
+        self._exposures: deque[tuple[int, QueuedEvent]] = deque()
+        self._next_seq = 0
+        for event in events:
+            self.append(event)
+
+    def append(self, event: QueuedEvent) -> None:
+        (self._capped if event.capped else self._exposures).append(
+            (self._next_seq, event)
+        )
+        self._next_seq += 1
+
+    def __len__(self) -> int:
+        return len(self._capped) + len(self._exposures)
+
+    def __iter__(self) -> Iterator[QueuedEvent]:
+        return (event for _, event in heapq.merge(self._capped, self._exposures))
+
+    def _next(self, take_capped: bool) -> "deque[tuple[int, QueuedEvent]] | None":
+        """The deque holding the oldest event this batch may still take."""
+        capped = self._capped if take_capped and self._capped else None
+        if capped is None or (self._exposures and self._exposures[0] < capped[0]):
+            return self._exposures or None
+        return capped
+
+    def take_batch(self) -> list[QueuedEvent]:
+        """Pop the next request's events, in order.
+
+        Registrations and endings past the per-request cap stay queued, in order, for
+        the next request; the body is kept under `MAX_BATCH_BYTES`.
+        """
+        batch: list[QueuedEvent] = []
+        size = _BATCH_ENVELOPE_BYTES
+        capped = 0
+        while len(batch) < MAX_EVENTS_PER_BATCH:
+            source = self._next(capped < MAX_REGISTRATIONS_AND_ENDINGS_PER_BATCH)
+            if source is None:
+                break
+            event = source[0][1]
+            added = event.bytes + (1 if batch else 0)
+            if batch and size + added > MAX_BATCH_BYTES:
+                break
+            source.popleft()
+            size += added
+            capped += event.capped
+            batch.append(event)
+        return batch
 
 
 def _is_retryable(error: Exception) -> bool:
@@ -148,12 +180,7 @@ def _post(
     request = Request(
         url=url,
         data=body,
-        headers={
-            "Accept": "application/json",
-            "Content-Type": "application/json",
-            "X-API-Key": api_key,
-            "User-Agent": f"coolhand-python/{__version__}",
-        },
+        headers=_json_headers(api_key),
         method="POST",
     )
     with opener.open(request, timeout=timeout) as response:
@@ -215,7 +242,9 @@ def _report_rejected(raw: bytes, batch: list[QueuedEvent], api_key: str) -> None
 
 
 class ExperimentEventService:
-    """Reach it as `Coolhand.experiments`. Every method queues and returns at once.
+    """The experiment event service, reached as `Coolhand.experiments`.
+
+    Every method queues and returns at once.
 
     The event's `type` must match the method, or it is dropped with a warning. Events
     go out in batches of up to 500 (at most 50 registrations and endings each) on the

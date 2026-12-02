@@ -2,6 +2,7 @@
 
 import json
 import threading
+import time
 from datetime import datetime, timezone
 from urllib.error import URLError
 
@@ -272,6 +273,52 @@ class TestUpdateExperiment:
             service.update_experiment(" ", name="n")
         assert service._opener.request is None
 
+    def test_rejects_an_update_with_no_fields_before_sending(self):
+        service = build_service(DETAIL)
+        with pytest.raises(ValueError, match="at least one field"):
+            service.update_experiment("exp1")
+        assert service._opener.request is None
+
+
+class CountingEvent(threading.Event):
+    """An Event that counts its waiters; with `answer_wait=False`, waiting times out."""
+
+    def __init__(self, answer_wait=True):
+        super().__init__()
+        self.answer_wait = answer_wait
+        self.waiting = 0
+        self.timeouts = []
+        self._count_lock = threading.Lock()
+
+    def wait(self, timeout=None):
+        with self._count_lock:
+            self.waiting += 1
+            self.timeouts.append(timeout)
+        return super().wait(timeout) if self.answer_wait else False
+
+
+def record_status_entries(monkeypatch, answer_wait=True):
+    """Give each status cache entry a `CountingEvent`; return the entries made."""
+    entries = []
+
+    class Entry(module._StatusEntry):
+        def __init__(self, expires_at):
+            super().__init__(expires_at)
+            self.done = CountingEvent(answer_wait)
+            entries.append(self)
+
+    monkeypatch.setattr(module, "_StatusEntry", Entry)
+    return entries
+
+
+def wait_until(condition, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while not condition():
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.01)
+    return True
+
 
 @pytest.fixture
 def clock(monkeypatch):
@@ -291,7 +338,7 @@ class TestExperimentStatus:
     def test_projects_the_private_key_detail_body(self):
         assert build_service(DETAIL).experiment_status(STATUS["key"]) == STATUS
 
-    def test_missing_revisions_read_as_none(self):
+    def test_null_revisions_read_as_empty_list(self):
         body = {**STATUS, "revisions": None}
         assert build_service(body).experiment_status("k")["revisions"] == []
 
@@ -373,36 +420,75 @@ class TestExperimentStatus:
         service.experiment_status("b")
         assert service._opener.calls == 2
 
+    def test_expired_entries_for_other_keys_are_evicted(self, clock):
+        service = build_service()
+        service._opener = CountingOpener(lambda _r: FakeResponse(STATUS))
+
+        service.experiment_status("a")
+        clock[0] += 61
+        service.experiment_status("b")
+        assert "a" not in service._status_cache
+        assert "b" in service._status_cache
+
     def test_cached_value_is_a_copy(self):
         service = build_service()
         service._opener = CountingOpener(lambda _r: FakeResponse(STATUS))
         service.experiment_status("k")["revisions"].clear()
         assert service.experiment_status("k") == STATUS
 
-    def test_concurrent_calls_for_one_key_share_a_request(self):
-        release = threading.Event()
+    def test_concurrent_calls_for_one_key_share_a_request(self, monkeypatch):
+        entries = record_status_entries(monkeypatch)
+        started, release = threading.Event(), threading.Event()
 
         def answer(_request):
+            started.set()
             release.wait(5)
             return FakeResponse(STATUS)
 
         service = build_service()
         service._opener = CountingOpener(answer)
         results = []
-        threads = [
-            threading.Thread(
-                target=lambda: results.append(service.experiment_status("k"))
-            )
-            for _ in range(5)
-        ]
-        for thread in threads:
+
+        def call():
+            results.append(service.experiment_status("k"))
+
+        owner = threading.Thread(target=call)
+        owner.start()
+        assert started.wait(5)
+        waiters = [threading.Thread(target=call) for _ in range(4)]
+        for thread in waiters:
             thread.start()
+        (entry,) = entries
+        assert wait_until(lambda: entry.done.waiting == 4)
         release.set()
-        for thread in threads:
+        for thread in [owner, *waiters]:
             thread.join(5)
 
         assert service._opener.calls == 1
         assert results == [STATUS] * 5
+
+    def test_a_caller_stops_waiting_on_a_stuck_request(self, monkeypatch):
+        entries = record_status_entries(monkeypatch, answer_wait=False)
+        started, release = threading.Event(), threading.Event()
+
+        def answer(_request):
+            started.set()
+            release.wait(5)
+            return FakeResponse(STATUS)
+
+        service = build_service()
+        service._opener = CountingOpener(answer)
+        owner = threading.Thread(target=service.experiment_status, args=("k",))
+        owner.start()
+        try:
+            assert started.wait(5)
+            assert service.experiment_status("k") is None
+            (entry,) = entries
+            assert entry.done.timeouts == [module._STATUS_TIMEOUT_SECONDS + 1]
+        finally:
+            release.set()
+            owner.join(5)
+        assert service._opener.calls == 1
 
     @pytest.mark.asyncio
     async def test_async_variant(self):
@@ -428,3 +514,96 @@ class TestCoolhandDelegation:
     def test_status_is_none_on_error(self, instance):
         instance.experiment_service._opener = FakeOpener(error=URLError("down"))
         assert instance.experiment_status("k") is None
+
+    def _answer(self, instance, body, status=200):
+        response = FakeResponse(body)
+        response.status = status
+        instance.experiment_service._opener = FakeOpener(response=response)
+        return instance.experiment_service._opener
+
+    def test_get_experiment(self, instance):
+        opener = self._answer(instance, DETAIL)
+        assert instance.get_experiment("exp1") == DETAIL
+        assert opener.request.get_method() == "GET"
+        assert opener.request.full_url == f"{BASE_URL}/api/v2/experiments/exp1"
+        assert opener.request.data is None
+
+    def test_get_experiment_by_key(self, instance):
+        opener = self._answer(instance, DETAIL)
+        assert instance.get_experiment_by_key("checkout-copy") == DETAIL
+        assert opener.request.get_method() == "GET"
+        assert opener.request.full_url == (
+            f"{BASE_URL}/api/v2/experiments/by_key/checkout-copy"
+        )
+        assert opener.request.data is None
+
+    def test_register_experiment(self, instance):
+        opener = self._answer(instance, DETAIL, status=201)
+        arms = [
+            {"key": "control", "role": "champion"},
+            {"key": "short", "role": "challenger"},
+        ]
+
+        result = instance.register_experiment(
+            key="checkout-copy",
+            name="Shorter copy",
+            evaluate_at=datetime(2026, 12, 21, tzinfo=timezone.utc),
+            arms=arms,
+            hypothesis="shorter is better",
+            primary_metric="feedback",
+            kind="prompt",
+            started_at="2026-12-01T00:00:00Z",
+            workload_id="wl1",
+        )
+
+        assert result == DETAIL
+        assert opener.request.get_method() == "POST"
+        assert opener.request.full_url == f"{BASE_URL}/api/v2/experiments"
+        assert json.loads(opener.request.data) == {
+            "experiment": {
+                "key": "checkout-copy",
+                "name": "Shorter copy",
+                "evaluate_at": "2026-12-21T00:00:00Z",
+                "arms": arms,
+                "hypothesis": "shorter is better",
+                "primary_metric": "feedback",
+                "kind": "prompt",
+                "started_at": "2026-12-01T00:00:00Z",
+                "workload_id": "wl1",
+            }
+        }
+
+    def test_update_experiment(self, instance):
+        opener = self._answer(instance, {**DETAIL, "status": "cancelled"})
+
+        result = instance.update_experiment(
+            "exp1",
+            name="n",
+            hypothesis="h",
+            primary_metric="cost",
+            evaluate_at="2026-12-25T00:00:00Z",
+            status="cancelled",
+        )
+
+        assert result["status"] == "cancelled"
+        assert opener.request.get_method() == "PATCH"
+        assert opener.request.full_url == f"{BASE_URL}/api/v2/experiments/exp1"
+        assert json.loads(opener.request.data) == {
+            "experiment": {
+                "name": "n",
+                "hypothesis": "h",
+                "primary_metric": "cost",
+                "evaluate_at": "2026-12-25T00:00:00Z",
+                "status": "cancelled",
+            }
+        }
+
+    @pytest.mark.asyncio
+    async def test_aexperiment_status(self, instance):
+        opener = self._answer(instance, STATUS)
+        assert await instance.aexperiment_status(STATUS["key"]) == STATUS
+        assert opener.request.get_method() == "GET"
+        assert opener.request.full_url == (
+            f"{BASE_URL}/api/v2/experiments/by_key/TicketTriage%23call/haiku_is_enough"
+        )
+        assert opener.request.data is None

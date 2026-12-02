@@ -13,7 +13,7 @@ import logging
 import threading
 import time
 from datetime import datetime
-from typing import Any, Literal, cast
+from typing import Any, cast
 
 from ._read_service import (
     QueryValue,
@@ -28,6 +28,7 @@ from ._read_service import (
 from .types import (
     Config,
     ExperimentDetail,
+    ExperimentEndStatus,
     ExperimentKind,
     ExperimentOrigin,
     ExperimentPrimaryMetric,
@@ -292,7 +293,7 @@ class ExperimentService(ReadService):
         hypothesis: str | None = None,
         primary_metric: ExperimentPrimaryMetric | None = None,
         evaluate_at: datetime | str | None = None,
-        status: Literal["concluded", "cancelled"] | None = None,
+        status: ExperimentEndStatus | None = None,
     ) -> ExperimentDetail:
         """Change an experiment, or end it by setting `status`.
 
@@ -312,24 +313,28 @@ class ExperimentService(ReadService):
             The updated experiment (detail view).
 
         Raises:
-            ValueError: If `experiment_id` is blank or a relative path segment, or
-                `evaluate_at` is neither a `datetime` nor a string, before any request.
+            ValueError: If `experiment_id` is blank or a relative path segment, no field
+                is given, or `evaluate_at` is neither a `datetime` nor a string, before
+                any request.
             CoolhandAPIError: On a non-2xx response, with `status` set — `422` for
                 reopening an ended test or an invalid field, `404` for an unknown id.
         """
         segment = _encode_path_id(experiment_id, "experiment_id", "update_experiment")
-        changes: dict[str, Any] = {
+        fields: dict[str, Any] = {
             "name": name,
             "hypothesis": hypothesis,
             "primary_metric": primary_metric,
             "evaluate_at": _timestamp_param(evaluate_at, "evaluate_at"),
             "status": status,
         }
+        changes = {k: v for k, v in fields.items() if v is not None}
+        if not changes:
+            raise ValueError("update_experiment needs at least one field to change")
 
         _status, body = _send_json(
             self._opener,
             f"{self.config['base_url']}{EXPERIMENTS_ENDPOINT}/{segment}",
-            {"experiment": {k: v for k, v in changes.items() if v is not None}},
+            {"experiment": changes},
             method="PATCH",
             api_key=self.api_key,
             timeout=self.timeout,
@@ -368,8 +373,8 @@ class ExperimentService(ReadService):
                     entry.value = self._fetch_status(key, entry)
                 finally:
                     entry.done.set()
-            else:
-                entry.done.wait()
+            elif not entry.done.wait(_STATUS_TIMEOUT_SECONDS + 1):
+                return None
             return copy.deepcopy(entry.value)
         except Exception as error:
             logger.warning(

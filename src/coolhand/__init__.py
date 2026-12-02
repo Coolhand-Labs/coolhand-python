@@ -10,7 +10,6 @@ Usage:
 
 import logging
 from datetime import datetime
-from typing import Literal
 
 from . import copilot_interceptor, httpx_interceptor
 from .client import CoolhandClient, get_instance, initialize, set_instance
@@ -35,13 +34,17 @@ from .types import (
     Config,
     DeclaredExperiment,
     ExperimentArm,
+    ExperimentArmDeclared,
     ExperimentArmRole,
     ExperimentArmType,
+    ExperimentChallenger,
     ExperimentDetail,
     ExperimentEndedEvent,
+    ExperimentEndStatus,
     ExperimentEventResult,
     ExperimentEventType,
     ExperimentExposureEvent,
+    ExperimentHypothesis,
     ExperimentKind,
     ExperimentOrigin,
     ExperimentPrimaryMetric,
@@ -50,7 +53,9 @@ from .types import (
     ExperimentStatus,
     ExperimentStatusInfo,
     ExperimentSummary,
+    ExperimentUnit,
     ExperimentVerdict,
+    ExperimentWindow,
     FailureActionableSummary,
     FailureCategory,
     FailureErrorPattern,
@@ -645,15 +650,20 @@ class Coolhand(CoolhandClient):
 
     @property
     def experiment_service(self) -> ExperimentService:
-        """Get the experiment service instance (the private-key reads and writes)."""
+        """Get the experiment service instance (`ExperimentService`: the private-key
+        reads and writes, and `experiment_status`). The experiment event service is
+        `experiments`."""
         return self._experiment_service
 
     @property
     def experiments(self) -> ExperimentEventService:
-        """The experiment service: `register`, `expose` and `ended` queue Squishling's
-        experiment events and return at once. They are batched to Coolhand with this
-        instance's key (the ingest key is enough) and never raise. Pending events are
-        sent by `flush()` and at process exit. See `ExperimentEventService`.
+        """The experiment event service (`ExperimentEventService`).
+
+        `register`, `expose` and `ended` queue Squishling's experiment events and
+        return at once. They are batched to Coolhand with this instance's key (the
+        ingest key is enough) and never raise. Pending events are sent by `flush()`
+        and at process exit. Not to be confused with `experiment_service`, which holds
+        the private-key reads and writes.
         """
         return self._experiments
 
@@ -748,6 +758,8 @@ class Coolhand(CoolhandClient):
         Raises:
             CoolhandAPIError: On a non-2xx response (`422` with
                 `{"errors": {field: [messages]}}` for an invalid experiment).
+            ValueError: If `evaluate_at` or `started_at` is neither a `datetime`
+                nor a string.
         """
         return self._experiment_service.register_experiment(
             key=key,
@@ -769,14 +781,15 @@ class Coolhand(CoolhandClient):
         hypothesis: str | None = None,
         primary_metric: ExperimentPrimaryMetric | None = None,
         evaluate_at: datetime | str | None = None,
-        status: Literal["concluded", "cancelled"] | None = None,
+        status: ExperimentEndStatus | None = None,
     ) -> ExperimentDetail:
         """Change an experiment, or end it with `status="concluded"` / `"cancelled"`.
 
         Requires the **private** API key. Only the fields given are sent.
 
         Raises:
-            ValueError: If `experiment_id` is blank or a relative path segment.
+            ValueError: If `experiment_id` is blank or a relative path segment, no
+                field is given, or `evaluate_at` is neither a `datetime` nor a string.
             CoolhandAPIError: On a non-2xx response (`422` for reopening an ended test,
                 `404` for an unknown id).
         """
@@ -857,14 +870,18 @@ __all__ = [
     "BulkLinkFeedbackResult",
     "DeclaredExperiment",
     "ExperimentArm",
+    "ExperimentArmDeclared",
     "ExperimentArmRole",
     "ExperimentArmType",
+    "ExperimentChallenger",
     "ExperimentDetail",
     "ExperimentEndedEvent",
+    "ExperimentEndStatus",
     "ExperimentEventResult",
     "ExperimentEventService",
     "ExperimentEventType",
     "ExperimentExposureEvent",
+    "ExperimentHypothesis",
     "ExperimentKind",
     "ExperimentOrigin",
     "ExperimentPrimaryMetric",
@@ -874,7 +891,9 @@ __all__ = [
     "ExperimentStatus",
     "ExperimentStatusInfo",
     "ExperimentSummary",
+    "ExperimentUnit",
     "ExperimentVerdict",
+    "ExperimentWindow",
     "ListExperimentsResponse",
     "RegisterExperimentArm",
     "RegisterExperimentKind",

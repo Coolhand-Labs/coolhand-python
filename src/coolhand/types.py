@@ -1,5 +1,6 @@
 """Minimal type definitions for Coolhand."""
 
+from datetime import datetime
 from typing import Any, Literal
 
 from typing_extensions import NotRequired, TypedDict
@@ -669,20 +670,24 @@ ExperimentPrimaryMetric = Literal[
 ]
 ExperimentVerdict = Literal["winner", "equivalent", "inconclusive"]
 ExperimentArmRole = Literal["champion", "challenger"]
+ExperimentEndStatus = Literal["concluded", "cancelled"]
 ExperimentArmType = Literal[
     "template", "metadata_tag", "bakeoff_champion", "bakeoff_challenger"
 ]
 
 
-class DeclaredExperimentArm(TypedDict):
+class DeclaredExperiment(TypedDict):
+    """The `experiment` tag `with_context` sends on captured logs."""
+
     key: str
     arm: str
+    fingerprint: NotRequired[str | None]  # `None` counts as not given
 
 
 class ExperimentArmDeclared(TypedDict):
     """Send this as `declared` on each log of an arm scored on tagged logs."""
 
-    experiment: DeclaredExperimentArm
+    experiment: DeclaredExperiment
 
 
 class ExperimentArm(TypedDict):
@@ -765,14 +770,6 @@ class RegisterExperimentArm(TypedDict):
     template_external_key: NotRequired[str]
 
 
-class DeclaredExperiment(TypedDict):
-    """The `experiment` tag `with_context` sends on captured logs."""
-
-    key: str
-    arm: str
-    fingerprint: NotRequired[str | None]  # `None` counts as not given
-
-
 class ExperimentHypothesis(TypedDict):
     text: str
     lowers: NotRequired[list[str]]
@@ -781,8 +778,8 @@ class ExperimentHypothesis(TypedDict):
 
 
 class ExperimentWindow(TypedDict):
-    starts_at: NotRequired[str | None]  # `None`: the first registration or exposure
-    ends_at: str
+    starts_at: NotRequired[str | datetime | None]  # `None`: first registration/exposure
+    ends_at: str | datetime
 
 
 class ExperimentUnit(TypedDict, total=False):
@@ -814,7 +811,7 @@ class ExperimentRegisteredEvent(TypedDict):
     challenger: ExperimentChallenger
     squawk_on_end: NotRequired[bool]
     squishling_version: NotRequired[str]
-    sent_at: str
+    sent_at: str | datetime
 
 
 class ExperimentExposureEvent(TypedDict):
@@ -829,7 +826,7 @@ class ExperimentExposureEvent(TypedDict):
     call_id: str
     request_ids: NotRequired[list[str]]  # The call's logs' `client_unique_id`s
     accepted_request_id: NotRequired[str | None]
-    occurred_at: str
+    occurred_at: str | datetime
     facts: NotRequired[dict[str, Any]]  # Up to 8KB of per-call facts
 
 
@@ -839,8 +836,8 @@ class ExperimentEndedEvent(TypedDict):
     type: Literal["experiment.ended"]
     experiment_key: str
     fingerprint: str
-    ended_at: str
-    noticed_at: NotRequired[str]
+    ended_at: str | datetime
+    noticed_at: NotRequired[str | datetime]
 
 
 ExperimentEventType = Literal[
@@ -849,7 +846,12 @@ ExperimentEventType = Literal[
 
 
 class ExperimentEventResult(TypedDict):
-    """The server's verdict on one event of a batch, in the batch's order."""
+    """The server's verdict on one event of a batch, in the batch's order.
+
+    Describes the per-event result `POST /api/v2/experiment_events` returns; no SDK
+    method returns it. `Coolhand.experiments` (the experiment event service) only logs
+    rejected events, by name.
+    """
 
     index: int
     type: ExperimentEventType | None  # `None` when the event had no known type

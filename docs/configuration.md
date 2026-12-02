@@ -72,7 +72,7 @@ coolhand = Coolhand(
 )
 ```
 
-Once the backlog is over the limit, new interactions are dropped, not queued, and counted in `get_stats()["logging"]["dropped_count"]`. Your application's calls are never slowed or failed by this. An interaction larger than the whole limit is still accepted when nothing else is queued or being delivered. The memory is released as each queued item is delivered.
+Once the backlog is over the limit, new interactions are dropped, not queued, and counted in `get_stats()["logging"]["dropped_count"]`. Your application's calls are never slowed or failed by this. An interaction larger than the whole limit is still accepted when nothing else is queued or being delivered. The memory is released as each queued item is delivered. Queued [experiment events](./experiments.md#the-experiment-event-service-ingest-key) count toward the same budget.
 
 ---
 

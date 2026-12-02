@@ -342,11 +342,12 @@ ch.register_experiment(
 )
 running = ch.list_experiments(status='running')['experiments']
 
+# exposure_event: a Squishling experiment.exposure event dict
 ch.experiments.expose(exposure_event)              # queued and batched, never raises
 status = ch.experiment_status('checkout-copy')     # None on any error
 ```
 
-The reads and writes raise `CoolhandAPIError`; the experiment service and `experiment_status` never raise. Tag captured calls with an arm via `with_context(experiment={"key": ..., "arm": ...})`. See [Experiments](./docs/experiments.md).
+The reads and writes raise `CoolhandAPIError`; the experiment event service (`ch.experiments`) and `experiment_status` never raise. Tag captured calls with an arm via `with_context(experiment={"key": ..., "arm": ...})`. See [Experiments](./docs/experiments.md).
 
 ## Linking Feedback to an Optimization
 

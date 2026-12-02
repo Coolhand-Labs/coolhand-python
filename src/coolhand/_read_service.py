@@ -226,6 +226,19 @@ def _by_key_url(base_url: str, endpoint: str, key: str, label: str) -> str:
     return f"{base_url}{endpoint}/by_key/{encoded}"
 
 
+def _json_headers(api_key: str | None, *, with_body: bool = True) -> dict[str, str]:
+    """Headers for a JSON request; `api_key=None` sends no `X-API-Key` at all."""
+    headers = {
+        "Accept": "application/json",
+        "User-Agent": f"coolhand-python/{__version__}",
+    }
+    if with_body:
+        headers["Content-Type"] = "application/json"
+    if api_key is not None:
+        headers["X-API-Key"] = api_key
+    return headers
+
+
 def _send_json(
     opener: OpenerDirector,
     url: str,
@@ -240,12 +253,7 @@ def _send_json(
     request = Request(
         url=url,
         data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Accept": "application/json",
-            "Content-Type": "application/json",
-            "X-API-Key": api_key,
-            "User-Agent": f"coolhand-python/{__version__}",
-        },
+        headers=_json_headers(api_key),
         method=method,
     )
     try:
@@ -361,12 +369,8 @@ class ReadService:
 
         `timeout` overrides the configured request timeout for this call.
         """
-        headers = {
-            "Accept": "application/json",
-            "User-Agent": f"coolhand-python/{__version__}",
-        }
-        if self.api_key or not self._keyless:
-            headers["X-API-Key"] = self.api_key
+        sends_key = bool(self.api_key) or not self._keyless
+        headers = _json_headers(self.api_key if sends_key else None, with_body=False)
         request = Request(url=url, headers=headers, method="GET")
 
         try:

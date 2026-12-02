@@ -2,9 +2,10 @@
 
 Nothing here is mocked. Unlike the other live modules this one needs the ingest
 (public) key, `COOLHAND_LIVE_INGEST_KEY`, alongside `COOLHAND_LIVE_BASE_URL`, and is
-skipped without it: the experiment service, the status read and experiment tags on
-logs all work with that key. The private-key endpoints are covered by the unit tests
-only. Every experiment reported here uses a fresh key, so re-runs never collide.
+skipped without either: the experiment event service, the status read and experiment
+tags on logs all work with that key. The private-key endpoints (list, get, get by key,
+register, update) also need `COOLHAND_LIVE_API_KEY` and are skipped without it. Every
+experiment reported here uses a fresh key, so re-runs never collide.
 """
 
 import logging
@@ -21,9 +22,12 @@ from coolhand.experiment_event_service import ExperimentEventService
 
 LIVE_BASE_URL = os.environ.get("COOLHAND_LIVE_BASE_URL", "")
 LIVE_INGEST_KEY = os.environ.get("COOLHAND_LIVE_INGEST_KEY", "")
-if not LIVE_INGEST_KEY:
+LIVE_API_KEY = os.environ.get("COOLHAND_LIVE_API_KEY", "")
+if not LIVE_BASE_URL or not LIVE_INGEST_KEY:
     pytest.skip(
-        "COOLHAND_LIVE_INGEST_KEY (a public key) is not set", allow_module_level=True
+        "COOLHAND_LIVE_BASE_URL and COOLHAND_LIVE_INGEST_KEY (a public key) are both "
+        "needed",
+        allow_module_level=True,
     )
 # Same ceiling as live_env.py, which cannot be imported here: it demands a private key.
 LIVE_TIMEOUT_SECONDS = 120
@@ -82,7 +86,7 @@ def live_client(api_key: str = LIVE_INGEST_KEY) -> CoolhandClient:
     )
 
 
-def live_status_service(api_key: str = LIVE_INGEST_KEY) -> ExperimentService:
+def live_experiment_service(api_key: str = LIVE_INGEST_KEY) -> ExperimentService:
     return ExperimentService(
         api_key=api_key,
         base_url=LIVE_BASE_URL,
@@ -117,7 +121,7 @@ class TestExperimentServiceLive:
         deliver(client)
 
         assert problems(caplog) == []
-        status = live_status_service().experiment_status(key)
+        status = live_experiment_service().experiment_status(key)
         assert status is not None
         assert sorted(status) == sorted(
             ["key", "status", "started_at", "evaluate_at", "ended_at", "revisions"]
@@ -166,7 +170,7 @@ class TestExperimentServiceLive:
         )
         deliver(client)
 
-        status = live_status_service().experiment_status(key)
+        status = live_experiment_service().experiment_status(key)
         assert status is not None
         (revision,) = status["revisions"]
         assert revision["ended_at"] is not None
@@ -187,14 +191,14 @@ class TestExperimentServiceLive:
             "was rejected:"
         )
         assert "unit_bucket" in message
-        assert live_status_service().experiment_status(key) is not None
+        assert live_experiment_service().experiment_status(key) is not None
 
     def test_status_of_an_unknown_key_is_none(self):
-        assert live_status_service().experiment_status(fresh_key()) is None
+        assert live_experiment_service().experiment_status(fresh_key()) is None
 
     def test_the_ingest_key_is_refused_the_private_key_list(self):
         with pytest.raises(CoolhandAPIError) as excinfo:
-            live_status_service().list_experiments()
+            live_experiment_service().list_experiments()
         assert excinfo.value.status == 401
 
     def test_an_experiment_tag_rides_on_a_captured_log(self, caplog):
@@ -231,4 +235,49 @@ class TestAuthenticationLive:
         assert "(401)" in record.getMessage()
 
     def test_status_with_an_invalid_key_is_none(self):
-        assert live_status_service(INVALID_KEY).experiment_status("anything") is None
+        service = live_experiment_service(INVALID_KEY)
+        assert service.experiment_status("anything") is None
+
+
+@pytest.mark.skipif(
+    not LIVE_API_KEY, reason="COOLHAND_LIVE_API_KEY (a private key) is not set"
+)
+class TestPrivateKeyLive:
+    def test_lists_experiments_with_pagination_from_the_headers(self):
+        result = live_experiment_service(LIVE_API_KEY).list_experiments(per=2)
+        assert len(result["experiments"]) <= 2
+        assert result["pagination"]["per_page"] == 2
+
+    def test_an_unknown_status_filter_is_a_422(self):
+        with pytest.raises(CoolhandAPIError) as excinfo:
+            live_experiment_service(LIVE_API_KEY).list_experiments(
+                status="paused"  # type: ignore[arg-type]
+            )
+        assert excinfo.value.status == 422
+
+    def test_registers_reads_by_id_and_key_and_cancels_an_experiment(self):
+        service = live_experiment_service(LIVE_API_KEY)
+        key = fresh_key()
+
+        registered = service.register_experiment(
+            key=key,
+            name=f"python live {key}",
+            evaluate_at=now() + timedelta(days=7),
+            arms=[
+                {"key": "control", "role": "champion"},
+                {"key": "variant", "role": "challenger"},
+            ],
+        )
+
+        assert registered["key"] == key
+        assert registered["origin"] == "api"
+        assert registered["status"] == "running"
+        experiment_id = registered["id"]
+        fetched = service.get_experiment(experiment_id)
+        assert (fetched["id"], fetched["key"]) == (experiment_id, key)
+        assert service.get_experiment_by_key(key)["id"] == experiment_id
+        cancelled = service.update_experiment(experiment_id, status="cancelled")
+        assert cancelled["status"] == "cancelled"
+        with pytest.raises(CoolhandAPIError) as excinfo:
+            service.update_experiment(experiment_id, status="concluded")
+        assert excinfo.value.status == 422

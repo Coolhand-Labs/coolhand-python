@@ -37,6 +37,8 @@ test:
 # COOLHAND_LIVE_FEEDBACK_IDS (comma-separated, 2+); see tests/live/test_feedback_links_live.py.
 # The step template live tests need COOLHAND_LIVE_STEP_TEMPLATE_ID and
 # COOLHAND_LIVE_TURN_LOG_ID; see tests/live/test_step_templates_live.py.
+# The experiments live tests need COOLHAND_LIVE_INGEST_KEY (a public key) and are skipped
+# without it; see tests/live/test_experiments_live.py.
 test-live:
 	$(UV_RUN) pytest tests/live
 

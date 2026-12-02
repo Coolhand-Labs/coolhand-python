@@ -1,0 +1,240 @@
+"""The experiment service: Squishling's experiment events, batched to Coolhand.
+
+`register`, `expose` and `ended` serialize an event and queue it on the client, whose
+background worker sends queued events to `POST /api/v2/experiment_events` with the key
+the SDK is configured with (the ingest key is enough). Delivery reuses the client's
+dispatch queue, worker thread, byte budget, `flush()` and `atexit` shutdown; the
+queueing and draining live on `CoolhandClient`, and the batching and sending here.
+"""
+
+import http.client
+import json
+import logging
+import time
+from collections import deque
+from dataclasses import dataclass
+from datetime import datetime
+from typing import TYPE_CHECKING, Any
+from urllib.error import HTTPError, URLError
+from urllib.request import OpenerDirector, Request
+
+from ._read_service import _error_body, _mask_key, _timestamp_param
+from .types import (
+    ExperimentEndedEvent,
+    ExperimentEventType,
+    ExperimentExposureEvent,
+    ExperimentRegisteredEvent,
+)
+from .version import __version__
+
+if TYPE_CHECKING:
+    from .client import CoolhandClient
+
+logger = logging.getLogger(__name__)
+
+EXPERIMENT_EVENTS_ENDPOINT = "/api/v2/experiment_events"
+
+# The endpoint's per-request limits.
+MAX_EVENTS_PER_BATCH = 500
+MAX_REGISTRATIONS_AND_ENDINGS_PER_BATCH = 50
+# Events held while Coolhand is slow or unreachable; past this, new ones are dropped.
+MAX_QUEUED_EVENTS = 10_000
+# The server refuses an ingest-key body over 10MB with a 413; stay a little under it.
+MAX_BATCH_BYTES = 10 * 1024 * 1024 - 1024
+_BATCH_ENVELOPE_BYTES = len('{"events":[]}')
+_RETRY_DELAY_SECONDS = 1.0
+
+
+@dataclass(frozen=True)
+class QueuedEvent:
+    json: str
+    bytes: int
+    # A registration or ending, which count toward the per-request cap of 50.
+    capped: bool
+    # Names the event in a rejection warning; the server reports only its index.
+    label: str
+
+
+def _json_default(value: Any) -> str:
+    if isinstance(value, datetime):
+        return _timestamp_param(value, "event timestamp") or ""
+    raise TypeError(f"{type(value).__name__} is not JSON serializable")
+
+
+def serialize_event(expected: ExperimentEventType, event: Any) -> QueuedEvent | None:
+    """Serialize `event` for the queue, or warn and return `None` if it can't be sent.
+
+    Serialized now, so a later change to the caller's object isn't sent and one
+    unserializable event can't sink the batch it would have joined.
+    """
+    actual = event.get("type") if isinstance(event, dict) else None
+    if actual != expected:
+        logger.warning(
+            "Dropped an experiment event: expected type %r, got %r", expected, actual
+        )
+        return None
+    try:
+        encoded = json.dumps(event, default=_json_default, allow_nan=False)
+    except (TypeError, ValueError, RecursionError) as error:
+        logger.warning("Dropped a %s event: %s", expected, error)
+        return None
+    size = len(encoded.encode("utf-8"))
+    if size + _BATCH_ENVELOPE_BYTES > MAX_BATCH_BYTES:
+        logger.warning(
+            "Dropped a %s event: larger than the 10MB request limit", expected
+        )
+        return None
+    exposure = expected == "experiment.exposure"
+    ident = (
+        f"call_id {event.get('call_id')!r}"
+        if exposure
+        else f"fingerprint {event.get('fingerprint')!r}"
+    )
+    return QueuedEvent(
+        json=encoded,
+        bytes=size,
+        capped=not exposure,
+        label=f"{expected} for {event.get('experiment_key')!r} ({ident})",
+    )
+
+
+def take_batch(pending: "deque[QueuedEvent]") -> list[QueuedEvent]:
+    """Pop the next request's events off `pending`, in order.
+
+    Registrations and endings past the per-request cap stay at the front of `pending`
+    for the next request; the body is kept under `MAX_BATCH_BYTES`.
+    """
+    batch: list[QueuedEvent] = []
+    held: list[QueuedEvent] = []
+    size = _BATCH_ENVELOPE_BYTES
+    capped = 0
+    while pending and len(batch) < MAX_EVENTS_PER_BATCH:
+        event = pending[0]
+        if event.capped and capped >= MAX_REGISTRATIONS_AND_ENDINGS_PER_BATCH:
+            held.append(pending.popleft())
+            continue
+        added = event.bytes + (1 if batch else 0)
+        if batch and size + added > MAX_BATCH_BYTES:
+            break
+        pending.popleft()
+        size += added
+        capped += event.capped
+        batch.append(event)
+    pending.extendleft(reversed(held))
+    return batch
+
+
+def _is_retryable(error: Exception) -> bool:
+    if isinstance(error, HTTPError):
+        return error.code == 429 or error.code >= 500
+    # http.client reports a malformed header (which can quote the key) as ValueError.
+    return not isinstance(error, ValueError)
+
+
+def _describe(error: Exception, api_key: str) -> str:
+    if isinstance(error, HTTPError):
+        return f"({error.code}) {_error_body(error, api_key)}"
+    if isinstance(error, URLError):
+        return _mask_key(str(error.reason), api_key)
+    if isinstance(error, ValueError):
+        # Type only: the message of a malformed-header ValueError embeds the key.
+        return type(error).__name__
+    return _mask_key(str(error) or type(error).__name__, api_key)
+
+
+def _post(
+    opener: OpenerDirector, url: str, body: bytes, api_key: str, timeout: float
+) -> bytes:
+    request = Request(
+        url=url,
+        data=body,
+        headers={
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "X-API-Key": api_key,
+            "User-Agent": f"coolhand-python/{__version__}",
+        },
+        method="POST",
+    )
+    with opener.open(request, timeout=timeout) as response:
+        data: bytes = response.read()
+        return data
+
+
+def send_batch(
+    batch: list[QueuedEvent],
+    *,
+    opener: OpenerDirector,
+    base_url: str,
+    api_key: str,
+    timeout: float,
+) -> None:
+    """POST one batch, retrying once on a network error, `429` or `5xx`. Never raises.
+
+    The server dedupes exposures and endings and upserts registrations, so a resent
+    batch is safe. A batch that still fails is logged as an error and dropped.
+    """
+    url = f"{base_url}{EXPERIMENT_EVENTS_ENDPOINT}"
+    body = ('{"events":[' + ",".join(e.json for e in batch) + "]}").encode("utf-8")
+    try:
+        try:
+            raw = _post(opener, url, body, api_key, timeout)
+        except (OSError, http.client.HTTPException, ValueError) as error:
+            if not _is_retryable(error):
+                raise
+            time.sleep(_RETRY_DELAY_SECONDS)
+            raw = _post(opener, url, body, api_key, timeout)
+    except (OSError, http.client.HTTPException, ValueError) as error:
+        # Like a failed log submission, but an error: these events are gone.
+        logger.error(
+            "Dropped %d experiment event(s): %s", len(batch), _describe(error, api_key)
+        )
+        return
+    try:
+        _report_rejected(raw, batch, api_key)
+    except Exception as error:
+        logger.warning(
+            "Sent %d experiment event(s) but could not read the results: %s",
+            len(batch),
+            type(error).__name__,
+        )
+
+
+def _report_rejected(raw: bytes, batch: list[QueuedEvent], api_key: str) -> None:
+    results = json.loads(raw).get("results")
+    for result in results if isinstance(results, list) else []:
+        if not isinstance(result, dict) or result.get("status") != "rejected":
+            continue
+        index = result.get("index")
+        if isinstance(index, int) and 0 <= index < len(batch):
+            label = batch[index].label
+        else:
+            label = f"experiment event {index!r}"
+        errors = _mask_key(json.dumps(result.get("errors")), api_key)
+        logger.warning("%s was rejected: %s", label, errors)
+
+
+class ExperimentEventService:
+    """Reach it as `Coolhand.experiments`. Every method queues and returns at once.
+
+    The event's `type` must match the method, or it is dropped with a warning. Events
+    go out in batches of up to 500 (at most 50 registrations and endings each) on the
+    client's background worker, and pending ones are sent by `flush()` and at process
+    exit. Nothing here ever raises into the caller; failures and rejected events are
+    logged.
+    """
+
+    def __init__(self, client: "CoolhandClient") -> None:
+        self._client = client
+
+    def register(self, event: ExperimentRegisteredEvent) -> None:
+        """Queue an `experiment.registered` event. Never raises."""
+        self._client._enqueue_experiment_event("experiment.registered", event)
+
+    def expose(self, event: ExperimentExposureEvent) -> None:
+        """Queue an `experiment.exposure` event. Never raises."""
+        self._client._enqueue_experiment_event("experiment.exposure", event)
+
+    def ended(self, event: ExperimentEndedEvent) -> None:
+        """Queue an `experiment.ended` event. Never raises."""
+        self._client._enqueue_experiment_event("experiment.ended", event)

@@ -1,0 +1,406 @@
+"""Access to the experiments (A/B tests) endpoints.
+
+Wraps `GET /api/v2/experiments` (list), `GET /api/v2/experiments/{id}`,
+`GET /api/v2/experiments/by_key/{key}`, `POST /api/v2/experiments` (register) and
+`PATCH /api/v2/experiments/{id}` (update), all with the client's **private** API key and
+raising `CoolhandAPIError` on failure, plus `experiment_status`, which works with the
+ingest (public) key too and never raises.
+"""
+
+import asyncio
+import copy
+import logging
+import threading
+import time
+from datetime import datetime
+from typing import Any, Literal, cast
+
+from ._read_service import (
+    QueryValue,
+    ReadService,
+    _by_key_url,
+    _encode_path_id,
+    _pagination_from_headers,
+    _send_json,
+    _timestamp_param,
+    _with_query,
+)
+from .types import (
+    Config,
+    ExperimentDetail,
+    ExperimentKind,
+    ExperimentOrigin,
+    ExperimentPrimaryMetric,
+    ExperimentRevision,
+    ExperimentStatus,
+    ExperimentStatusInfo,
+    ExperimentSummary,
+    ListExperimentsResponse,
+    RegisterExperimentArm,
+    RegisterExperimentKind,
+)
+
+logger = logging.getLogger(__name__)
+
+EXPERIMENTS_ENDPOINT = "/api/v2/experiments"
+
+# The server answers the status read with `Cache-Control: max-age=60, private`.
+_STATUS_CACHE_SECONDS = 60.0
+# Long enough to spare the API a request per caller, short enough that a blip, or an
+# experiment this process has just reported, isn't reported unknown for a minute.
+_FAILED_STATUS_CACHE_SECONDS = 5.0
+# Callers wait on the status read before an assignment, so a hung API must cost them
+# seconds, not the SDK-wide 30s request timeout.
+_STATUS_TIMEOUT_SECONDS = 5.0
+_STATUSES = ("running", "concluded", "cancelled")
+
+
+class _StatusEntry:
+    def __init__(self, expires_at: float) -> None:
+        self.expires_at = expires_at
+        self.value: ExperimentStatusInfo | None = None
+        self.done = threading.Event()
+
+
+def _nullable_str(value: Any) -> str | None:
+    return value if isinstance(value, str) else None
+
+
+def _to_revision(raw: Any) -> ExperimentRevision | None:
+    if (
+        not isinstance(raw, dict)
+        or not isinstance(raw.get("fingerprint"), str)
+        or raw.get("status") not in _STATUSES
+    ):
+        return None
+    traffic = raw.get("traffic_percent")
+    return {
+        "fingerprint": raw["fingerprint"],
+        "status": raw["status"],
+        "traffic_percent": traffic
+        if isinstance(traffic, (int, float)) and not isinstance(traffic, bool)
+        else None,
+        "registered_at": _nullable_str(raw.get("registered_at")),
+        "ended_at": _nullable_str(raw.get("ended_at")),
+    }
+
+
+def _to_status_info(raw: Any) -> ExperimentStatusInfo | None:
+    """Project the ingest-key status body or the private-key detail body onto the
+    status fields, or `None` if it is neither."""
+    if (
+        not isinstance(raw, dict)
+        or not isinstance(raw.get("key"), str)
+        or raw.get("status") not in _STATUSES
+        or not isinstance(raw.get("started_at"), str)
+        or not isinstance(raw.get("evaluate_at"), str)
+    ):
+        return None
+    raw_revisions = raw.get("revisions")
+    revisions: list[ExperimentRevision] = []
+    for entry in raw_revisions if isinstance(raw_revisions, list) else []:
+        revision = _to_revision(entry)
+        if revision is None:
+            return None
+        revisions.append(revision)
+    return {
+        "key": raw["key"],
+        "status": raw["status"],
+        "started_at": raw["started_at"],
+        "evaluate_at": raw["evaluate_at"],
+        "ended_at": _nullable_str(raw.get("ended_at")),
+        "revisions": revisions,
+    }
+
+
+class ExperimentService(ReadService):
+    """Register, read and end experiments, and check whether one should still run.
+
+    Example:
+        >>> from coolhand import ExperimentService
+        >>> service = ExperimentService(api_key="your-private-api-key")
+        >>> running = service.list_experiments(status="running")["experiments"]
+        >>> service.update_experiment(running[0]["id"], status="concluded")
+    """
+
+    _resource_label = "Experiment"
+
+    def __init__(self, config: Config | None = None, **kwargs: Any) -> None:
+        super().__init__(config, **kwargs)
+        self._status_cache: dict[str, _StatusEntry] = {}
+        self._status_lock = threading.Lock()
+
+    def list_experiments(
+        self,
+        *,
+        status: ExperimentStatus | None = None,
+        origin: ExperimentOrigin | None = None,
+        kind: ExperimentKind | None = None,
+        workload_id: str | None = None,
+        page: int | None = None,
+        per: int | None = None,
+    ) -> ListExperimentsResponse:
+        """List the client's experiments, newest first, detected and registered alike.
+
+        Args:
+            status: "running", "concluded" or "cancelled".
+            origin: "detected", "bakeoff", "api", "admin" or "squishling".
+            kind: "model", "temperature", "provider", "mixed", "prompt", "bakeoff" or
+                "custom".
+            workload_id: Workload hashid.
+            page: Page number, 1-based.
+            per: Page size (default 25, max 100, both enforced server-side).
+
+        Returns:
+            A dict with `experiments` and `pagination`, the latter read from the
+            response headers.
+
+        Raises:
+            CoolhandAPIError: On a non-2xx response, with `status` set — `401` for a
+                missing/invalid/public key, `422` for an unknown `status`, `origin` or
+                `kind`. Also raised, with `status` left `None`, on a transport failure
+                or a body that is not a JSON array.
+        """
+        filters: dict[str, QueryValue] = {
+            "status": status,
+            "origin": origin,
+            "kind": kind,
+            "workload_id": workload_id,
+            "page": page,
+            "per": per,
+        }
+        url = _with_query(f"{self.config['base_url']}{EXPERIMENTS_ENDPOINT}", filters)
+
+        body, headers = self._get_json_array(url, "Experiment list")
+
+        experiments: list[ExperimentSummary] = body
+        self._log(f"Fetched {len(experiments)} experiment(s)")
+        return {
+            "experiments": experiments,
+            "pagination": _pagination_from_headers(headers, page, per),
+        }
+
+    def get_experiment(self, experiment_id: str) -> ExperimentDetail:
+        """Get one experiment by hashid, with its last evaluation and `revisions`.
+
+        Raises:
+            ValueError: If `experiment_id` is blank, not a string, or a relative path
+                segment, before any request is made.
+            CoolhandAPIError: On a non-2xx response, with `status` set — `404` for an
+                unknown id or one belonging to another client, `401` for a
+                missing/invalid/public key.
+        """
+        segment = _encode_path_id(experiment_id, "experiment_id", "get_experiment")
+        url = f"{self.config['base_url']}{EXPERIMENTS_ENDPOINT}/{segment}"
+        body, _headers = self._get_json_object(url, "Experiment")
+        return cast(ExperimentDetail, body)
+
+    def get_experiment_by_key(self, key: str) -> ExperimentDetail:
+        """Get one experiment by the key it was registered with.
+
+        Same body as `get_experiment` with the private key. With the ingest key the
+        server returns only the status fields; use `experiment_status` for that.
+
+        Raises:
+            ValueError: If `key` is blank or has an empty, `.` or `..` path segment
+                (`a/`, `a//b`, `a/../b`), which this route cannot address, before any
+                request is made.
+            CoolhandAPIError: On a non-2xx response, with `status` set — `404` for an
+                unknown key, `401` for a missing/invalid key.
+        """
+        url = _by_key_url(
+            self.config["base_url"], EXPERIMENTS_ENDPOINT, key, "get_experiment_by_key"
+        )
+        body, _headers = self._get_json_object(url, "Experiment")
+        return cast(ExperimentDetail, body)
+
+    def register_experiment(
+        self,
+        *,
+        key: str,
+        name: str,
+        evaluate_at: datetime | str,
+        arms: list[RegisterExperimentArm],
+        hypothesis: str | None = None,
+        kind: RegisterExperimentKind | None = None,
+        primary_metric: ExperimentPrimaryMetric | None = None,
+        started_at: datetime | str | None = None,
+        workload_id: str | None = None,
+    ) -> ExperimentDetail:
+        """Register an A/B test for Coolhand to score nightly.
+
+        Only the fields given are sent. A `datetime` (naive means UTC) is sent as
+        ISO-8601 UTC; a string is passed through for the server to validate.
+
+        Args:
+            key: Letters, digits and `_.:#/?!-`, at most 255 characters, not starting
+                with `auto-`.
+            name: Display name.
+            evaluate_at: When the test concludes.
+            arms: 2-10 arms, exactly one with `role="champion"`. An arm with a
+                `template_id` or `template_external_key` is scored on that template's
+                traffic; one with neither on the logs you tag with it.
+            hypothesis: At most 2000 characters.
+            kind: Default "custom".
+            primary_metric: Decides the winner. Default "correctness_pass_rate".
+            started_at: When traffic starts counting. Default: now.
+            workload_id: Workload hashid.
+
+        Returns:
+            The registered experiment (detail view).
+
+        Raises:
+            ValueError: If `evaluate_at` or `started_at` is neither a `datetime` nor a
+                string, before any request is made.
+            CoolhandAPIError: On a non-2xx response, with `status` set — `422` (body
+                `{"errors": {field: [messages]}}`) for an invalid or taken key, a bad
+                arm set or too many running tests, `401` for a missing/invalid/public
+                key.
+        """
+        experiment: dict[str, Any] = {
+            "key": key,
+            "name": name,
+            "evaluate_at": _timestamp_param(evaluate_at, "evaluate_at"),
+            "arms": arms,
+        }
+        optional: dict[str, Any] = {
+            "hypothesis": hypothesis,
+            "kind": kind,
+            "primary_metric": primary_metric,
+            "started_at": _timestamp_param(started_at, "started_at"),
+            "workload_id": workload_id,
+        }
+        experiment.update({k: v for k, v in optional.items() if v is not None})
+
+        _status, body = _send_json(
+            self._opener,
+            f"{self.config['base_url']}{EXPERIMENTS_ENDPOINT}",
+            {"experiment": experiment},
+            method="POST",
+            api_key=self.api_key,
+            timeout=self.timeout,
+            label=self._resource_label,
+        )
+        self._log(f"Registered experiment {key}")
+        return cast(ExperimentDetail, body)
+
+    def update_experiment(
+        self,
+        experiment_id: str,
+        *,
+        name: str | None = None,
+        hypothesis: str | None = None,
+        primary_metric: ExperimentPrimaryMetric | None = None,
+        evaluate_at: datetime | str | None = None,
+        status: Literal["concluded", "cancelled"] | None = None,
+    ) -> ExperimentDetail:
+        """Change an experiment, or end it by setting `status`.
+
+        Only the fields given are sent. `evaluate_at` and `primary_metric` can only
+        change while the test is running.
+
+        Args:
+            experiment_id: The experiment hashid.
+            name: Display name.
+            hypothesis: Free text.
+            primary_metric: Re-scores the test.
+            evaluate_at: A `datetime` (naive means UTC) or an ISO-8601 string.
+            status: "concluded" (scored one last time) or "cancelled". A concluded or
+                cancelled test can't be reopened.
+
+        Returns:
+            The updated experiment (detail view).
+
+        Raises:
+            ValueError: If `experiment_id` is blank or a relative path segment, or
+                `evaluate_at` is neither a `datetime` nor a string, before any request.
+            CoolhandAPIError: On a non-2xx response, with `status` set — `422` for
+                reopening an ended test or an invalid field, `404` for an unknown id.
+        """
+        segment = _encode_path_id(experiment_id, "experiment_id", "update_experiment")
+        changes: dict[str, Any] = {
+            "name": name,
+            "hypothesis": hypothesis,
+            "primary_metric": primary_metric,
+            "evaluate_at": _timestamp_param(evaluate_at, "evaluate_at"),
+            "status": status,
+        }
+
+        _status, body = _send_json(
+            self._opener,
+            f"{self.config['base_url']}{EXPERIMENTS_ENDPOINT}/{segment}",
+            {"experiment": {k: v for k, v in changes.items() if v is not None}},
+            method="PATCH",
+            api_key=self.api_key,
+            timeout=self.timeout,
+            label=self._resource_label,
+        )
+        self._log(f"Updated experiment {experiment_id}")
+        return cast(ExperimentDetail, body)
+
+    def experiment_status(self, key: str) -> ExperimentStatusInfo | None:
+        """Whether an experiment, and each of its fingerprints, should still run.
+
+        Works with the ingest key, which reads only experiments Squishling reported, as
+        well as the private key. Each answer is cached per key for 60 seconds (a 404 or
+        failure for 5), and concurrent calls for one key share a request. The request
+        gives up after 5 seconds (or `request_timeout`, if lower).
+
+        Returns:
+            `{key, status, started_at, evaluate_at, ended_at, revisions}`, or `None` for
+            an unknown key, any error or a timeout. Never raises.
+        """
+        try:
+            now = time.monotonic()
+            with self._status_lock:
+                cached = self._status_cache.get(key)
+                owner = cached is None or cached.expires_at <= now
+                if owner:
+                    for cached_key, old in list(self._status_cache.items()):
+                        if old.expires_at <= now:
+                            del self._status_cache[cached_key]
+                    entry = _StatusEntry(now + _STATUS_CACHE_SECONDS)
+                    self._status_cache[key] = entry
+                else:
+                    entry = cast(_StatusEntry, cached)
+            if owner:
+                try:
+                    entry.value = self._fetch_status(key, entry)
+                finally:
+                    entry.done.set()
+            else:
+                entry.done.wait()
+            return copy.deepcopy(entry.value)
+        except Exception as error:
+            logger.warning(
+                "experiment_status(%r) failed: %s", key, type(error).__name__
+            )
+            return None
+
+    async def aexperiment_status(self, key: str) -> ExperimentStatusInfo | None:
+        """Async `experiment_status`, run on a worker thread via `asyncio.to_thread`."""
+        return await asyncio.to_thread(self.experiment_status, key)
+
+    def _fetch_status(
+        self, key: str, entry: _StatusEntry
+    ) -> ExperimentStatusInfo | None:
+        try:
+            url = _by_key_url(
+                self.config["base_url"], EXPERIMENTS_ENDPOINT, key, "experiment_status"
+            )
+            body, _headers = self._get_json_object(
+                url, "Experiment", min(self.timeout, _STATUS_TIMEOUT_SECONDS)
+            )
+            status = _to_status_info(body)
+            if status is None:
+                logger.warning("experiment_status(%r): unexpected response shape", key)
+        except Exception as error:
+            status = None
+            # A 404 is the normal answer for an experiment the server doesn't know yet.
+            if getattr(error, "status", None) != 404:
+                logger.warning("experiment_status(%r) failed: %s", key, error)
+        if status is None:
+            entry.expires_at = min(
+                entry.expires_at, time.monotonic() + _FAILED_STATUS_CACHE_SECONDS
+            )
+        return status

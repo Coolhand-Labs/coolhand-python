@@ -1,0 +1,128 @@
+# Experiments (A/B Tests)
+
+Coolhand tracks A/B tests ("experiments"): ones it detects in your traffic, ones you register over
+the API, and ones Squishling runs on live calls. Coolhand scores each one nightly against its
+`primary_metric` and records a verdict. The SDK covers three parts:
+
+- **Register, read and end** experiments with your **private** API key.
+- **The experiment service** (`Coolhand.experiments`): sends Squishling-style registrations,
+  exposures and endings in batches with the ingest (public) key, and checks whether an experiment
+  should still run (`experiment_status`).
+- **Experiment tags** on captured logs, so an arm can be scored on the calls you tag with it.
+
+## Register, read and end (private API key)
+
+```python
+from datetime import datetime, timezone
+
+from coolhand import Coolhand
+
+ch = Coolhand(api_key="your-private-api-key")
+
+experiment = ch.register_experiment(
+    key="checkout-copy",
+    name="Shorter checkout copy",
+    hypothesis="Shorter copy gets better feedback",
+    primary_metric="feedback",
+    evaluate_at=datetime(2026, 12, 21, tzinfo=timezone.utc),
+    arms=[
+        {"key": "control", "role": "champion", "template_id": "tmpl_hashid"},
+        {"key": "short", "role": "challenger"},  # scored on the logs you tag with it
+    ],
+)
+
+result = ch.list_experiments(status="running", per=50)  # {"experiments", "pagination"}
+by_key = ch.get_experiment_by_key("checkout-copy")
+same = ch.get_experiment(experiment["id"])
+ch.update_experiment(experiment["id"], status="concluded")
+```
+
+| Method | Endpoint | Notes |
+|---|---|---|
+| `list_experiments(*, status, origin, kind, workload_id, page, per)` | `GET /api/v2/experiments` | `per` is at most 100. Returns `{"experiments", "pagination"}`, pagination read from the `X-*` headers. |
+| `get_experiment(experiment_id)` | `GET /api/v2/experiments/{id}` | Adds `result` (the last evaluation) and `revisions`. |
+| `get_experiment_by_key(key)` | `GET /api/v2/experiments/by_key/{key}` | Each `/`-separated part of the key is URL-encoded on its own (`a#b/c` → `a%23b/c`). A key with an empty, `.` or `..` part (`a/`, `a//b`, `a/../b`) can't be put in that path, so it raises `ValueError` before sending. |
+| `register_experiment(*, key, name, evaluate_at, arms, ...)` | `POST /api/v2/experiments` | 2-10 `arms`, exactly one `champion`. Only the fields given are sent; a `datetime` (naive means UTC) is sent as ISO-8601 UTC. |
+| `update_experiment(experiment_id, *, ...)` | `PATCH /api/v2/experiments/{id}` | `name`, `hypothesis`, `primary_metric`, `evaluate_at`, or `status="concluded"`/`"cancelled"`. Only the fields given are sent. An ended test can't be reopened. |
+
+The request bodies use the wire's field names (`evaluate_at`, `template_id`). Every method raises
+`CoolhandAPIError` with `.status` on a non-2xx response: `401` for a missing, invalid or public key,
+`404` for an unknown id or key (or another client's), and `422` (`{"errors": {field: [messages]}}`)
+for an invalid filter or body. They are also on `ExperimentService`, which takes the same config as
+the other services.
+
+An arm registered without a template is scored on tagged logs: send its `declared["experiment"]`
+value (on the arm in the response) as the experiment tag on its calls; see below.
+
+## The experiment service (ingest key)
+
+`ch.experiments` takes Squishling's experiment events and sends them, unchanged, to
+`POST /api/v2/experiment_events` with the key the SDK is configured with. The ingest key is enough.
+
+```python
+ch.experiments.register({"type": "experiment.registered", "experiment_key": key, ...})
+ch.experiments.expose({"type": "experiment.exposure", "experiment_key": key, ...})
+ch.experiments.ended({"type": "experiment.ended", "experiment_key": key, ...})
+
+ch.flush()  # hands pending events to the background worker; shutdown() waits for it
+```
+
+- Each method serializes the event and queues it on the caller's thread, then returns; **nothing
+  ever raises**. The event's `type` must match the method, and the event must be JSON-serializable
+  (`datetime` values are sent as ISO-8601 UTC), or it is dropped with a warning. A later change to
+  your dict is not sent.
+- Events go out on the same background worker as captured logs. Events queued while a batch is in
+  flight go out together: up to 500 per request, at most 50 of them registrations and endings (the
+  rest wait for the next request), and under the 10MB body limit.
+- A network error, `429` or `5xx` is retried once after a second. The server dedupes exposures and
+  endings and upserts registrations, so a resent batch is safe. Any other failure drops the batch
+  and is logged as an error.
+- The server answers with one result per event; each `rejected` one is logged as a warning, named
+  by its `type`, `experiment_key` and `call_id` (exposures) or `fingerprint`. The rest of the batch
+  is unaffected.
+- At most 10,000 events are held, within the `max_queued_bytes` budget shared with captured logs;
+  past either, new events are dropped with one warning until the queue drains.
+- With `auto_submit` (the default) events are handed to the worker as they are queued; otherwise
+  on `flush()`. `shutdown()`, which also runs at process exit, waits up to 5 seconds for them. While
+  Coolhand is unreachable each batch can take two `request_timeout`s before it is dropped.
+- Without an API key, events are discarded.
+
+The event fields are in the API reference (`Report Experiment Events`) and in the
+`ExperimentRegisteredEvent`, `ExperimentExposureEvent` and `ExperimentEndedEvent` types.
+
+### Should it still run?
+
+```python
+status = ch.experiment_status("TicketTriage#call/haiku_is_enough")
+if status is None or status["status"] != "running":
+    ...  # use the champion
+```
+
+`experiment_status(key)` reads `GET /api/v2/experiments/by_key/{key}` and returns `{key, status,
+started_at, evaluate_at, ended_at, revisions}`, where each revision (one per fingerprint) has its
+own `status`. It works with either key; with the ingest key the server answers only for experiments
+Squishling reported. It returns `None` for an unknown key, any error or a timeout, and never raises.
+It gives up after 5 seconds (or `request_timeout`, if lower). Each answer is cached per key for 60
+seconds (the server's `Cache-Control: max-age`); a 404, timeout or other failure for 5 seconds.
+Concurrent calls for one key, from any thread, share a request. `aexperiment_status` runs it on a
+worker thread for `asyncio` callers.
+
+## Experiment tags on captured logs
+
+Declare the arm a call ran under with `with_context`; every log captured inside is sent with
+`declared.experiment = {key, arm, fingerprint}`, even with no workload or template declared.
+
+```python
+from coolhand import with_context
+
+with with_context(
+    experiment={
+        "key": "TicketTriage#call/haiku_is_enough",
+        "arm": "challenger",
+        "fingerprint": "3f9a1c2b4d5e",
+    }
+):
+    anthropic_client.messages.create(...)
+```
+
+See [Declared Workloads and Templates](./declared-workloads.md#experiment-tags) for the rules.

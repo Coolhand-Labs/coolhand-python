@@ -10,6 +10,7 @@ import threading
 import time
 import uuid
 import weakref
+from collections import deque
 from datetime import datetime, timezone
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -25,8 +26,15 @@ from ._config import (
     _resolve_max_queued_bytes,
     _resolve_request_timeout,
 )
+from .experiment_event_service import (
+    MAX_QUEUED_EVENTS,
+    QueuedEvent,
+    send_batch,
+    serialize_event,
+    take_batch,
+)
 from .httpx_interceptor import DEFAULT_EXCLUDE_API_PATTERNS
-from .types import Config, RequestData, ResponseData
+from .types import Config, ExperimentEventType, RequestData, ResponseData
 from .version import __version__
 
 logger = logging.getLogger(__name__)
@@ -59,6 +67,10 @@ _SHUTDOWN_TIMEOUT = 5.0
 
 # Sentinel telling the worker thread to stop after finishing queued work.
 _SHUTDOWN_SENTINEL = object()
+
+# Tells the worker to send the queued experiment events. At most one is waiting on the
+# dispatch queue at a time, so events queued meanwhile go out together.
+_EXPERIMENT_DRAIN = object()
 
 # Sensitive headers to mask
 SENSITIVE_HEADERS = [
@@ -759,6 +771,11 @@ class CoolhandClient:
         # the plain counters (_interaction_count, _dropped_count,
         # _delivery_failure_count), all reachable from multiple threads.
         self._state_lock = threading.Lock()
+        # Experiment events waiting for _EXPERIMENT_DRAIN, their bytes counted in
+        # _queued_bytes. All three guarded by _state_lock.
+        self._experiment_events: deque[QueuedEvent] = deque()
+        self._experiment_drain_pending = False
+        self._experiment_queue_full_warned = False
         # Process that built this state, so a fork-inherited copy can be
         # recognised in the child (see _reset_after_fork()).
         self._pid = os.getpid()
@@ -960,7 +977,11 @@ class CoolhandClient:
         # Lock-free reads, diagnostics only: Queue.qsize() would take the
         # queue's own mutex, which may be orphaned too. `.queue` is the
         # underlying deque.
-        inherited = len(self._queue) + len(self._dispatch_queue.queue)
+        inherited = (
+            len(self._queue)
+            + len(self._dispatch_queue.queue)
+            + len(self._experiment_events)
+        )
         self._init_runtime_state()
         logger.debug(
             "Reset fork-inherited client; discarded %d pending interactions", inherited
@@ -1055,6 +1076,8 @@ class CoolhandClient:
                         break
                     if item is not _SHUTDOWN_SENTINEL:
                         self._deliver(item)
+                # Events whose drain could not be scheduled (dispatch queue full).
+                self._deliver_experiment_events()
                 with self._worker_lock:
                     if not self._dispatch_queue.empty():
                         # Something was enqueued (holding this same lock,
@@ -1079,6 +1102,9 @@ class CoolhandClient:
         (it's total today, but a subclass override or monkeypatch could
         change that) — a single bad item must not silently kill delivery
         for every interaction still queued behind it."""
+        if interaction is _EXPERIMENT_DRAIN:
+            self._deliver_experiment_events()
+            return
         try:
             delivered = self._send_one(interaction)
         except Exception:
@@ -1111,7 +1137,11 @@ class CoolhandClient:
         True — there's nowhere to submit them, so it's not a delivery
         failure; get_stats()["config"]["has_api_key"] tells you why nothing
         is ever being sent.
+
+        Queued experiment events (see `Coolhand.experiments`) are handed to the same
+        worker here; they are never counted as dropped.
         """
+        self._schedule_experiment_drain()
         with self._state_lock:
             if not self._queue:
                 return True
@@ -1178,6 +1208,102 @@ class CoolhandClient:
                 )
 
         return dropped == 0
+
+    def _enqueue_experiment_event(
+        self, event_type: ExperimentEventType, event: Any
+    ) -> None:
+        """Queue one experiment event for `_drain_experiment_events`. Never raises.
+
+        Bounded by `MAX_QUEUED_EVENTS` and by the `max_queued_bytes` budget shared
+        with captured interactions; past either, new events are dropped with one
+        warning until the queue has drained.
+        """
+        try:
+            if not (self.config.get("api_key") or "").strip():
+                logger.debug("No API key configured, skipping experiment event")
+                return
+            queued = serialize_event(event_type, event)
+            if queued is None:
+                return
+            budget = self.config.get("max_queued_bytes")
+            with self._state_lock:
+                full = len(self._experiment_events) >= MAX_QUEUED_EVENTS or bool(
+                    budget
+                    and self._queued_bytes
+                    and self._queued_bytes + queued.bytes > budget
+                )
+                warn = full and not self._experiment_queue_full_warned
+                if full:
+                    self._experiment_queue_full_warned = True
+                else:
+                    self._experiment_events.append(queued)
+                    self._queued_bytes += queued.bytes
+            if warn:
+                logger.warning(
+                    "Experiment event queue is full; dropping new events until it "
+                    "drains"
+                )
+            if not full and self.config.get("auto_submit"):
+                self._schedule_experiment_drain()
+        except Exception as error:
+            logger.warning("Dropped a %s event: %s", event_type, type(error).__name__)
+
+    def _schedule_experiment_drain(self) -> None:
+        """Put `_EXPERIMENT_DRAIN` on the dispatch queue unless one is waiting there.
+
+        If it can't be queued, the events stay put for the next call, or for the
+        worker's final drain at shutdown.
+        """
+        with self._state_lock:
+            if self._experiment_drain_pending or not self._experiment_events:
+                return
+            self._experiment_drain_pending = True
+        with self._worker_lock:
+            scheduled = self._ensure_worker_locked()
+            if scheduled:
+                try:
+                    self._dispatch_queue.put_nowait(_EXPERIMENT_DRAIN)
+                except queue.Full:
+                    scheduled = False
+        if not scheduled:
+            with self._state_lock:
+                self._experiment_drain_pending = False
+
+    def _deliver_experiment_events(self) -> None:
+        """`_drain_experiment_events`, guarded so it can never kill the worker."""
+        try:
+            self._drain_experiment_events()
+        except Exception:
+            logger.exception("Unexpected error delivering experiment events")
+
+    def _drain_experiment_events(self) -> None:
+        """Send queued experiment events, one batch at a time, until none are left.
+
+        Runs on the worker thread. Events queued while a batch is in flight join a
+        later batch of this same drain.
+        """
+        with self._state_lock:
+            self._experiment_drain_pending = False
+        while True:
+            with self._state_lock:
+                batch = take_batch(self._experiment_events)
+                if not self._experiment_events:
+                    self._experiment_queue_full_warned = False
+            if not batch:
+                return
+            try:
+                send_batch(
+                    batch,
+                    opener=_opener,
+                    base_url=self.config["base_url"],
+                    api_key=(self.config.get("api_key") or "").strip(),
+                    timeout=self.config["request_timeout"],
+                )
+            finally:
+                with self._state_lock:
+                    self._queued_bytes = max(
+                        0, self._queued_bytes - sum(e.bytes for e in batch)
+                    )
 
     def get_stats(self) -> dict[str, Any]:
         """Get client statistics."""

@@ -44,7 +44,7 @@ async def run(ticket):
 ## `with_context`
 
 ```python
-with_context(*, reporter=None, workload=None, template=None)
+with_context(*, reporter=None, workload=None, template=None, experiment=None)
 ```
 
 | Argument | Shape | Notes |
@@ -52,6 +52,7 @@ with_context(*, reporter=None, workload=None, template=None)
 | `reporter` | `str` | Name of the system declaring the identity. |
 | `workload` | `{"id" \| "key", "name"?, "description"?}` | `description` is at most 1,000 characters. |
 | `template` | `{"id" \| "key", "name"?}` | A template `key` needs a workload (see below). |
+| `experiment` | `{"key", "arm", "fingerprint"?}` | The experiment arm the calls ran under. See [Experiment tags](#experiment-tags). |
 
 Only those fields are forwarded; anything else in the mapping is dropped.
 
@@ -128,6 +129,31 @@ with with_context(workload={"key": "Report#build"}):
 For task queues such as [Dramatiq](./dramatiq.md), enter `with_context` **inside the
 actor body** (or decorate the actor function), not where the message is enqueued; the
 worker thread does not see the enqueuing thread's context.
+
+## Experiment tags
+
+`experiment={"key": ..., "arm": ..., "fingerprint": ...}` tags each captured log with the
+experiment arm it ran under, sent as `declared.experiment`, even with no workload or
+template declared. See [Experiments](./experiments.md) for registering and scoring them.
+
+```python
+with with_context(
+    experiment={"key": "TicketTriage#call/haiku_is_enough", "arm": "challenger"}
+):
+    client.messages.create(...)
+```
+
+- `key` and `arm` go together; `fingerprint` is optional. `key`: at most 255 characters,
+  `arm`: at most 100, each starting with a letter or digit and made of letters, digits
+  and `_.:#/?!-`. `fingerprint`: 1-64 lowercase hex characters. `"fingerprint": None`
+  counts as not given.
+- Unlike a bad workload or template, a missing or invalid tag never raises: all three
+  fields are dropped and the block still runs. The first invalid tag in a process logs
+  one warning; later ones are dropped quietly.
+- An inner block that sets `experiment` replaces the outer tag as a whole; one that
+  doesn't (or passes `None`) inherits it, even if it declares a new workload or template.
+  An inner block with an invalid tag clears the outer one, so its calls never count
+  toward the outer arm.
 
 ## Explicit Upserts
 

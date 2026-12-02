@@ -226,16 +226,17 @@ def _by_key_url(base_url: str, endpoint: str, key: str, label: str) -> str:
     return f"{base_url}{endpoint}/by_key/{encoded}"
 
 
-def _put_json(
+def _send_json(
     opener: OpenerDirector,
     url: str,
     payload: dict[str, Any],
     *,
+    method: str,
     api_key: str,
     timeout: float,
     label: str,
 ) -> tuple[int, dict[str, Any]]:
-    """PUT `payload` as JSON; return `(status, body)` or raise `CoolhandAPIError`."""
+    """Send `payload` as JSON; return `(status, body)` or raise `CoolhandAPIError`."""
     request = Request(
         url=url,
         data=json.dumps(payload).encode("utf-8"),
@@ -245,7 +246,7 @@ def _put_json(
             "X-API-Key": api_key,
             "User-Agent": f"coolhand-python/{__version__}",
         },
-        method="PUT",
+        method=method,
     )
     try:
         with opener.open(request, timeout=timeout) as response:
@@ -355,8 +356,11 @@ class ReadService:
         """Get the HTTP timeout, in seconds."""
         return self.config["request_timeout"]
 
-    def _get_json(self, url: str) -> tuple[Any, Message]:
-        """GET `url` and parse the JSON body, raising `CoolhandAPIError` on failure."""
+    def _get_json(self, url: str, timeout: float | None = None) -> tuple[Any, Message]:
+        """GET `url` and parse the JSON body, raising `CoolhandAPIError` on failure.
+
+        `timeout` overrides the configured request timeout for this call.
+        """
         headers = {
             "Accept": "application/json",
             "User-Agent": f"coolhand-python/{__version__}",
@@ -366,7 +370,9 @@ class ReadService:
         request = Request(url=url, headers=headers, method="GET")
 
         try:
-            with self._opener.open(request, timeout=self.timeout) as response:
+            with self._opener.open(
+                request, timeout=self.timeout if timeout is None else timeout
+            ) as response:
                 raw = response.read().decode("utf-8")
                 response_headers = response.headers
         except HTTPError as error:
@@ -387,7 +393,7 @@ class ReadService:
             ) from error
         except ValueError as error:
             # Type only, no chained cause: the original quotes the API key (see
-            # _put_json).
+            # _send_json).
             raise CoolhandAPIError(
                 f"{self._resource_label} request failed: {type(error).__name__}"
             ) from None
@@ -410,9 +416,11 @@ class ReadService:
             )
         return body, headers
 
-    def _get_json_object(self, url: str, what: str) -> tuple[dict[str, Any], Message]:
+    def _get_json_object(
+        self, url: str, what: str, timeout: float | None = None
+    ) -> tuple[dict[str, Any], Message]:
         """`_get_json` for a show endpoint; `what` names it in the error message."""
-        body, headers = self._get_json(url)
+        body, headers = self._get_json(url, timeout)
         if not isinstance(body, dict):
             raise CoolhandAPIError(
                 f"{what} response was not a JSON object: "

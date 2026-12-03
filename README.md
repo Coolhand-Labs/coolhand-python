@@ -327,6 +327,21 @@ categories = help_center.list_help_categories()
 
 Anonymous callers are limited to 30 requests per minute per IP. If `api_key` is passed (or `COOLHAND_API_KEY` is set) it is sent and lifts the limit; a key the server rejects is a `401`. A `Coolhand` instance exposes the same three methods and sends its own key. See [Reading the Help Center](./docs/help-center.md) for parameters, the category filter and errors.
 
+## Searching the Model Catalog
+
+`ModelCatalog` searches Coolhand's public model and pricing catalog (per-token input and output prices, context windows, capabilities, deprecation). It needs **no API key**, so it works without a `Coolhand` instance:
+
+```python
+from coolhand import ModelCatalog
+
+catalog = ModelCatalog()
+
+models = catalog.search_models(provider='anthropic', capability='vision', sort='per_input_cost asc')
+model = catalog.get_model(models[0]['slug'])  # full record: batch/reasoning costs, pricing tiers, history
+```
+
+The listing is not paginated, so cache the result rather than calling it repeatedly. Anonymous callers are limited to 1 request per minute per IP (`429` beyond that). Only a **private** `api_key` (or `COOLHAND_API_KEY`) lifts the limit; a public key does not. A key the server rejects is a `401`. A `Coolhand` instance exposes `search_models` and `get_model` and sends its own key. See [Searching the Model Catalog](./docs/model-catalog.md) for the filters and errors.
+
 ## Linking Feedback to an Optimization
 
 `link_feedback`, `bulk_link_feedback` (batches of 100) and `unlink_feedback` attach feedback to an optimization as evidence. Private API key required; errors raise `CoolhandAPIError`. See [Linking Feedback](./docs/feedback-links.md).
@@ -398,6 +413,7 @@ See [Verifying Interception in Your Tests](./docs/testing.md) for what it catche
 - [Reading Realized Savings](./docs/savings.md) — get what switching templates or models has saved you, in total and per workload, using the private API key
 - [Reading Logs](./docs/logs.md) — search logs by cost, time window and more, and fetch one log's content and cost breakdown, summarize failures by error pattern
 - [Reading the Help Center](./docs/help-center.md) — search and read Coolhand's help center articles with `HelpCenterDocs`, no API key required
+- [Searching the Model Catalog](./docs/model-catalog.md) — search model pricing and capabilities and fetch one model's full record with `ModelCatalog`, no API key required
 
 ## Related Packages
 

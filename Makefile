@@ -39,7 +39,7 @@ test:
 # COOLHAND_LIVE_TURN_LOG_ID; see tests/live/test_step_templates_live.py.
 # The experiments live tests need COOLHAND_LIVE_INGEST_KEY (a public key) as well as
 # COOLHAND_LIVE_BASE_URL, and the module is skipped without either; its private-key tests
-# (list, register, update) also need COOLHAND_LIVE_API_KEY. See
+# (list, get, get by key, register, update) also need COOLHAND_LIVE_API_KEY. See
 # tests/live/test_experiments_live.py.
 test-live:
 	$(UV_RUN) pytest tests/live

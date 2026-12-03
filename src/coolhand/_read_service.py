@@ -107,11 +107,11 @@ def _with_query(url: str, filters: dict[str, QueryValue]) -> str:
 
 
 def _timestamp_param(value: datetime | str | None, name: str) -> str | None:
-    """Serialise a `since`/`until` bound for the wire.
+    """Serialise a timestamp for the wire: a query bound, body field or event field.
 
     A `datetime` becomes ISO8601 UTC (naive means UTC); a string is passed through for
-    the server to validate. `urlencode` turns a `+hh:mm` offset in a string into `%2B`,
-    so it never arrives as a space and a 422.
+    the server to validate. In a query string, `urlencode` turns a `+hh:mm` offset into
+    `%2B`, so it never arrives as a space and a 422.
 
     Raises:
         ValueError: If `value` is neither a `datetime` nor a `str`.

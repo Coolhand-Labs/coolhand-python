@@ -109,6 +109,12 @@ seconds (the server's `Cache-Control: max-age`); a 404, timeout or other failure
 Concurrent calls for one key, from any thread, share a request. `aexperiment_status` runs it on a
 worker thread for `asyncio` callers.
 
+The example above treats `None` as "use the champion", the cautious choice, since `None` can't
+tell an unknown key from a failure. Squishling instead keeps running on a 404. To do the same, so
+an experiment you have just reported keeps running before the server knows it, stop only when
+`status is not None and status["status"] != "running"`; that also keeps it running through a
+timeout or error.
+
 ## Experiment tags on captured logs
 
 Declare the arm a call ran under with `with_context`; every log captured inside is sent with

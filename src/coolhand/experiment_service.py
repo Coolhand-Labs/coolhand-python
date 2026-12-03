@@ -10,10 +10,12 @@ ingest (public) key too and never raises.
 import asyncio
 import copy
 import logging
+import os
 import threading
 import time
+import weakref
 from datetime import datetime
-from typing import Any, cast
+from typing import Any, cast, get_args
 
 from ._read_service import (
     QueryValue,
@@ -53,7 +55,7 @@ _FAILED_STATUS_CACHE_SECONDS = 5.0
 # Callers wait on the status read before an assignment, so a hung API must cost them
 # seconds, not the SDK-wide 30s request timeout.
 _STATUS_TIMEOUT_SECONDS = 5.0
-_STATUSES = ("running", "concluded", "cancelled")
+_STATUSES = get_args(ExperimentStatus)
 
 
 class _StatusEntry:
@@ -61,6 +63,25 @@ class _StatusEntry:
         self.expires_at = expires_at
         self.value: ExperimentStatusInfo | None = None
         self.done = threading.Event()
+
+
+# Every live service, so a fork() child can reset all of them (see below).
+_live_services: "weakref.WeakSet[ExperimentService]" = weakref.WeakSet()
+
+
+def _reset_status_caches_after_fork() -> None:
+    """Runs in a fork() child. The child inherits each status cache, including any
+    entry a parent thread was still fetching, which nothing in the child will ever
+    finish, and `_status_lock` in whatever state that thread left it."""
+    for service in list(_live_services):
+        try:
+            service._init_status_cache()
+        except Exception:
+            pass
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_status_caches_after_fork)
 
 
 def _nullable_str(value: Any) -> str | None:
@@ -128,6 +149,10 @@ class ExperimentService(ReadService):
 
     def __init__(self, config: Config | None = None, **kwargs: Any) -> None:
         super().__init__(config, **kwargs)
+        self._init_status_cache()
+        _live_services.add(self)
+
+    def _init_status_cache(self) -> None:
         self._status_cache: dict[str, _StatusEntry] = {}
         self._status_lock = threading.Lock()
 
@@ -371,6 +396,11 @@ class ExperimentService(ReadService):
             if owner:
                 try:
                     entry.value = self._fetch_status(key, entry)
+                except BaseException:
+                    # Interrupted (a worker time limit, KeyboardInterrupt): cache
+                    # nothing, so the next call asks again.
+                    entry.expires_at = 0.0
+                    raise
                 finally:
                     entry.done.set()
             elif not entry.done.wait(_STATUS_TIMEOUT_SECONDS + 1):

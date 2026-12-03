@@ -269,14 +269,23 @@ class TestPrivateKeyLive:
             ],
         )
 
-        assert registered["key"] == key
-        assert registered["origin"] == "api"
-        assert registered["status"] == "running"
         experiment_id = registered["id"]
-        fetched = service.get_experiment(experiment_id)
-        assert (fetched["id"], fetched["key"]) == (experiment_id, key)
-        assert service.get_experiment_by_key(key)["id"] == experiment_id
-        cancelled = service.update_experiment(experiment_id, status="cancelled")
+        cancelled, cancel_error = None, None
+        # Cancel even when an assertion fails: a running test holds one of the
+        # client's 50 running slots for the 7 days until `evaluate_at`.
+        try:
+            assert registered["key"] == key
+            assert registered["origin"] == "api"
+            assert registered["status"] == "running"
+            fetched = service.get_experiment(experiment_id)
+            assert (fetched["id"], fetched["key"]) == (experiment_id, key)
+            assert service.get_experiment_by_key(key)["id"] == experiment_id
+        finally:
+            try:
+                cancelled = service.update_experiment(experiment_id, status="cancelled")
+            except CoolhandAPIError as error:
+                cancel_error = error
+        assert cancelled is not None, f"cancel failed: {cancel_error}"
         assert cancelled["status"] == "cancelled"
         with pytest.raises(CoolhandAPIError) as excinfo:
             service.update_experiment(experiment_id, status="concluded")

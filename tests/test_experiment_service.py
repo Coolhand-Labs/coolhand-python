@@ -1,6 +1,7 @@
 """Tests for ExperimentService: the private-key endpoints and `experiment_status`."""
 
 import json
+import os
 import threading
 import time
 from datetime import datetime, timezone
@@ -489,6 +490,48 @@ class TestExperimentStatus:
             release.set()
             owner.join(5)
         assert service._opener.calls == 1
+
+    def test_an_interrupted_fetch_is_not_cached(self):
+        class Interrupted(BaseException):
+            pass
+
+        def answer(_request):
+            if service._opener.calls == 1:
+                raise Interrupted()
+            return FakeResponse(STATUS)
+
+        service = build_service()
+        service._opener = CountingOpener(answer)
+
+        with pytest.raises(Interrupted):
+            service.experiment_status("k")
+        assert service.experiment_status("k") == STATUS
+        assert service._opener.calls == 2
+
+    @pytest.mark.skipif(not hasattr(os, "fork"), reason="requires os.fork")
+    # Forking from a multi-threaded pytest process is the scenario under test.
+    @pytest.mark.filterwarnings("ignore:.*multi-threaded.*:DeprecationWarning")
+    def test_a_forked_child_starts_with_a_fresh_status_cache(self):
+        service = build_service()
+        # A fetch in flight in the parent, holding the lock, that the child never ends.
+        service._status_cache["k"] = module._StatusEntry(time.monotonic() + 60)
+        service._status_lock.acquire()
+        try:
+            pid = os.fork()
+            if pid == 0:  # child
+                code = 1
+                try:
+                    fresh = service._status_cache == {}
+                    unlocked = service._status_lock.acquire(blocking=False)
+                    code = 0 if fresh and unlocked else 2
+                finally:
+                    os._exit(code)
+            _pid, status = os.waitpid(pid, 0)
+        finally:
+            service._status_lock.release()
+
+        assert os.waitstatus_to_exitcode(status) == 0
+        assert "k" in service._status_cache
 
     @pytest.mark.asyncio
     async def test_async_variant(self):

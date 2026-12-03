@@ -1,5 +1,6 @@
 """Tests for the experiment event service (`Coolhand.experiments`) and its delivery."""
 
+import http.client
 import json
 import logging
 import queue
@@ -67,8 +68,12 @@ def ended(**overrides):
     }
 
 
-def queued(capped=False, size=10, label="e"):
-    return QueuedEvent(json="{}", bytes=size, capped=capped, label=label)
+def queued(capped=False, size=10, name="e"):
+    return QueuedEvent(json=json.dumps({"name": name}), bytes=size, capped=capped)
+
+
+def name_of(event):
+    return json.loads(event.json)["name"]
 
 
 def response(body=b'{"results": []}', status=202):
@@ -164,20 +169,20 @@ class TestTakeBatch:
         assert len(pending) == 1
 
     def test_registrations_and_endings_past_50_wait_in_order(self):
-        capped = [queued(capped=True, label=f"r{i}") for i in range(52)]
-        exposures = [queued(label=f"x{i}") for i in range(3)]
+        capped = [queued(capped=True, name=f"r{i}") for i in range(52)]
+        exposures = [queued(name=f"x{i}") for i in range(3)]
         pending = PendingEvents([*capped, *exposures])
 
         batch = pending.take_batch()
 
-        assert [e.label for e in batch] == [
+        assert [name_of(e) for e in batch] == [
             *(f"r{i}" for i in range(50)),
             "x0",
             "x1",
             "x2",
         ]
-        assert [e.label for e in pending] == ["r50", "r51"]
-        assert [e.label for e in pending.take_batch()] == ["r50", "r51"]
+        assert [name_of(e) for e in pending] == ["r50", "r51"]
+        assert [name_of(e) for e in pending.take_batch()] == ["r50", "r51"]
 
     def test_body_stays_under_the_byte_limit(self):
         half = MAX_BATCH_BYTES // 2
@@ -188,30 +193,30 @@ class TestTakeBatch:
     def test_held_registrations_keep_their_place_among_exposures(self):
         pending = PendingEvents(
             [
-                queued(label="x0"),
-                *(queued(capped=True, label=f"r{i}") for i in range(52)),
-                queued(label="x1"),
-                queued(capped=True, label="r52"),
-                queued(label="x2"),
+                queued(name="x0"),
+                *(queued(capped=True, name=f"r{i}") for i in range(52)),
+                queued(name="x1"),
+                queued(capped=True, name="r52"),
+                queued(name="x2"),
             ]
         )
 
         batch = pending.take_batch()
 
-        assert [e.label for e in batch] == [
+        assert [name_of(e) for e in batch] == [
             "x0",
             *(f"r{i}" for i in range(50)),
             "x1",
             "x2",
         ]
-        assert [e.label for e in pending] == ["r50", "r51", "r52"]
+        assert [name_of(e) for e in pending] == ["r50", "r51", "r52"]
 
     def test_held_registrations_are_not_scanned(self):
         held = 10_000
         pending = PendingEvents(
             [
                 *(queued(capped=True) for _ in range(held)),
-                *(queued(label="x") for _ in range(3)),
+                *(queued(name="x") for _ in range(3)),
             ]
         )
         with patch.object(
@@ -224,11 +229,11 @@ class TestTakeBatch:
         assert len(pending) == held - MAX_REGISTRATIONS_AND_ENDINGS_PER_BATCH
 
     def test_iterates_in_the_order_queued(self):
-        labels = ["x0", "r0", "x1", "r1", "r2", "x2"]
+        names = ["x0", "r0", "x1", "r1", "r2", "x2"]
         pending = PendingEvents(
-            queued(capped=lbl[0] == "r", label=lbl) for lbl in labels
+            queued(capped=name[0] == "r", name=name) for name in names
         )
-        assert [e.label for e in pending] == labels
+        assert [name_of(e) for e in pending] == names
         assert len(pending) == 6
 
     def test_empty_queue_is_an_empty_batch(self):
@@ -265,6 +270,8 @@ class TestSendBatch:
             http_error(BASE_URL, 429, "slow down"),
             URLError("refused"),
             TimeoutError("timed out"),
+            http.client.IncompleteRead(b""),
+            http.client.BadStatusLine(""),
         ],
     )
     def test_retries_once_after_a_second(self, error, no_retry_delay):
@@ -297,6 +304,17 @@ class TestSendBatch:
         assert opener.open.call_count == 2
         assert caplog.records[-1].levelno == logging.ERROR
         assert "refused" in caplog.text
+
+    def test_a_batch_whose_response_breaks_twice_is_dropped_and_logged(self, caplog):
+        opener = MagicMock()
+        opener.open.side_effect = http.client.BadStatusLine("garbled")
+
+        send([queued()], opener)
+
+        assert opener.open.call_count == 2
+        (record,) = caplog.records
+        assert record.levelno == logging.ERROR
+        assert record.getMessage().startswith("Dropped 1 experiment event(s): ")
 
     def test_a_malformed_header_error_does_not_echo_the_key(self, caplog):
         opener = MagicMock()
@@ -333,11 +351,24 @@ class TestSendBatch:
             '{"unit_bucket": ["out of range"]}'
         )
 
-    @pytest.mark.parametrize("body", [b"", b"not json", b"[]", b'{"results": 5}'])
-    def test_an_unreadable_result_never_raises(self, body):
+    @pytest.mark.parametrize("body", [b"", b"not json", b"[]"])
+    def test_an_unreadable_result_is_warned_about(self, body, caplog):
         opener = MagicMock()
         opener.open.return_value = response(body)
         send([queued()], opener)
+
+        (record,) = caplog.records
+        assert record.levelno == logging.WARNING
+        assert record.getMessage().startswith(
+            "Sent 1 experiment event(s) but could not read the results"
+        )
+
+    def test_results_that_are_not_a_list_are_ignored(self, caplog):
+        opener = MagicMock()
+        opener.open.return_value = response(b'{"results": 5}')
+        send([queued()], opener)
+
+        assert caplog.records == []
 
 
 @pytest.fixture
@@ -606,6 +637,31 @@ class TestClientDelivery:
             ["b"],
         ]
         assert client._experiment_drain_pending is False
+
+    def test_an_unexpected_drain_error_is_logged_and_frees_the_queue(
+        self, opener, caplog
+    ):
+        client = make_client(auto_submit=False)
+        service = ExperimentEventService(client)
+        service.expose(exposure("lost"))
+        client._experiment_drain_pending = True
+        with patch("coolhand.client.send_batch", side_effect=RuntimeError("boom")):
+            client._deliver_experiment_events()
+
+        assert "Unexpected error delivering experiment events" in caplog.text
+        assert client._queued_bytes == 0
+        assert client._experiment_drain_pending is False
+
+        service.expose(exposure("next"))
+        # No worker runs, so the drain marker stays on the dispatch queue.
+        with patch.object(client, "_ensure_worker_locked", return_value=True):
+            client.flush()
+        assert client._dispatch_queue.qsize() == 1
+
+        client.shutdown()
+        assert [[e["call_id"] for e in batch] for batch in sent_events(opener)] == [
+            ["next"]
+        ]
 
     def test_a_forked_child_drops_the_parents_events(self, opener, monkeypatch):
         client = make_client(auto_submit=False)

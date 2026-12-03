@@ -52,8 +52,22 @@ class QueuedEvent:
     bytes: int
     # A registration or ending, which count toward the per-request cap of 50.
     capped: bool
-    # Names the event in a rejection warning; the server reports only its index.
-    label: str
+
+    @property
+    def label(self) -> str:
+        """Names the event in a rejection warning; the server reports only its index.
+
+        Built from `json` when asked, so a queued event holds nothing that
+        `max_queued_bytes` doesn't count.
+        """
+        event = json.loads(self.json)
+        kind = event.get("type")
+        ident = (
+            f"call_id {event.get('call_id')!r}"
+            if kind == "experiment.exposure"
+            else f"fingerprint {event.get('fingerprint')!r}"
+        )
+        return f"{kind} for {event.get('experiment_key')!r} ({ident})"
 
 
 def _json_default(value: Any) -> str:
@@ -85,17 +99,8 @@ def serialize_event(expected: ExperimentEventType, event: Any) -> QueuedEvent | 
             "Dropped a %s event: larger than the 10MB request limit", expected
         )
         return None
-    exposure = expected == "experiment.exposure"
-    ident = (
-        f"call_id {event.get('call_id')!r}"
-        if exposure
-        else f"fingerprint {event.get('fingerprint')!r}"
-    )
     return QueuedEvent(
-        json=encoded,
-        bytes=size,
-        capped=not exposure,
-        label=f"{expected} for {event.get('experiment_key')!r} ({ident})",
+        json=encoded, bytes=size, capped=expected != "experiment.exposure"
     )
 
 

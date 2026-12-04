@@ -7,13 +7,11 @@ dispatch queue, worker thread, byte budget, `flush()` and `atexit` shutdown; the
 queueing and draining live on `CoolhandClient`, and the batching and sending here.
 """
 
-import heapq
 import http.client
 import json
 import logging
 import time
 from collections import deque
-from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
@@ -111,12 +109,10 @@ class PendingEvents:
     over the ones held back by the per-request cap without scanning them.
     """
 
-    def __init__(self, events: Iterable[QueuedEvent] = ()) -> None:
+    def __init__(self) -> None:
         self._capped: deque[tuple[int, QueuedEvent]] = deque()
         self._exposures: deque[tuple[int, QueuedEvent]] = deque()
         self._next_seq = 0
-        for event in events:
-            self.append(event)
 
     def append(self, event: QueuedEvent) -> None:
         (self._capped if event.capped else self._exposures).append(
@@ -126,9 +122,6 @@ class PendingEvents:
 
     def __len__(self) -> int:
         return len(self._capped) + len(self._exposures)
-
-    def __iter__(self) -> Iterator[QueuedEvent]:
-        return (event for _, event in heapq.merge(self._capped, self._exposures))
 
     def _next(self, take_capped: bool) -> "deque[tuple[int, QueuedEvent]] | None":
         """The deque holding the oldest event this batch may still take."""

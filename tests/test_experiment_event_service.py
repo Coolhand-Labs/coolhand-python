@@ -76,6 +76,13 @@ def name_of(event):
     return json.loads(event.encoded)["name"]
 
 
+def pending_of(events):
+    pending = PendingEvents()
+    for event in events:
+        pending.append(event)
+    return pending
+
+
 def response(body=b'{"results": []}', status=202):
     resp = MagicMock()
     resp.status = status
@@ -164,14 +171,14 @@ class TestSerializeEvent:
 
 class TestTakeBatch:
     def test_at_most_500_events_per_request(self):
-        pending = PendingEvents(queued() for _ in range(MAX_EVENTS_PER_BATCH + 1))
+        pending = pending_of(queued() for _ in range(MAX_EVENTS_PER_BATCH + 1))
         assert len(pending.take_batch()) == MAX_EVENTS_PER_BATCH
         assert len(pending) == 1
 
     def test_registrations_and_endings_past_50_wait_in_order(self):
         capped = [queued(capped=True, name=f"r{i}") for i in range(52)]
         exposures = [queued(name=f"x{i}") for i in range(3)]
-        pending = PendingEvents([*capped, *exposures])
+        pending = pending_of([*capped, *exposures])
 
         batch = pending.take_batch()
 
@@ -181,17 +188,16 @@ class TestTakeBatch:
             "x1",
             "x2",
         ]
-        assert [name_of(e) for e in pending] == ["r50", "r51"]
         assert [name_of(e) for e in pending.take_batch()] == ["r50", "r51"]
 
     def test_body_stays_under_the_byte_limit(self):
         half = MAX_BATCH_BYTES // 2
-        pending = PendingEvents([queued(size=half), queued(size=half), queued(size=1)])
+        pending = pending_of([queued(size=half), queued(size=half), queued(size=1)])
         assert len(pending.take_batch()) == 1
         assert len(pending) == 2
 
     def test_held_registrations_keep_their_place_among_exposures(self):
-        pending = PendingEvents(
+        pending = pending_of(
             [
                 queued(name="x0"),
                 *(queued(capped=True, name=f"r{i}") for i in range(52)),
@@ -209,11 +215,11 @@ class TestTakeBatch:
             "x1",
             "x2",
         ]
-        assert [name_of(e) for e in pending] == ["r50", "r51", "r52"]
+        assert [name_of(e) for e in pending.take_batch()] == ["r50", "r51", "r52"]
 
     def test_held_registrations_are_not_scanned(self):
         held = 10_000
-        pending = PendingEvents(
+        pending = pending_of(
             [
                 *(queued(capped=True) for _ in range(held)),
                 *(queued(name="x") for _ in range(3)),
@@ -228,13 +234,12 @@ class TestTakeBatch:
         assert step.call_count == len(batch) + 1
         assert len(pending) == held - MAX_REGISTRATIONS_AND_ENDINGS_PER_BATCH
 
-    def test_iterates_in_the_order_queued(self):
+    def test_a_batch_keeps_the_order_queued(self):
         names = ["x0", "r0", "x1", "r1", "r2", "x2"]
-        pending = PendingEvents(
-            queued(capped=name[0] == "r", name=name) for name in names
-        )
-        assert [name_of(e) for e in pending] == names
+        pending = pending_of(queued(capped=name[0] == "r", name=name) for name in names)
         assert len(pending) == 6
+        assert [name_of(e) for e in pending.take_batch()] == names
+        assert len(pending) == 0
 
     def test_empty_queue_is_an_empty_batch(self):
         assert PendingEvents().take_batch() == []
@@ -488,7 +493,7 @@ class TestClientDelivery:
     def test_without_auto_submit_events_wait_for_flush(self, opener):
         client = make_client(auto_submit=False)
         ExperimentEventService(client).expose(exposure())
-        assert list(client._experiment_events)
+        assert len(client._experiment_events) == 1
         assert sent_events(opener) == []
 
         client.flush()
@@ -521,16 +526,14 @@ class TestClientDelivery:
         for i in range(4):
             service.expose(exposure(f"c{i}"))
 
-        assert [
-            json.loads(e.encoded)["call_id"] for e in client._experiment_events
-        ] == [
-            "c0",
-            "c1",
-        ]
+        assert len(client._experiment_events) == 2
         assert caplog.text.count("Experiment event queue is full") == 1
 
         client.flush()
         client.shutdown()
+        assert [[e["call_id"] for e in batch] for batch in sent_events(opener)] == [
+            ["c0", "c1"]
+        ]
         service.expose(exposure("c4"))
         service.expose(exposure("c5"))
         service.expose(exposure("c6"))
@@ -542,7 +545,8 @@ class TestClientDelivery:
         service.expose(exposure("a"))
         service.expose(exposure("b"))
         assert len(client._experiment_events) == 1
-        assert client._queued_bytes == next(iter(client._experiment_events)).size
+        (event,) = client._experiment_events.take_batch()
+        assert client._queued_bytes == event.size
 
     def test_queued_events_count_against_flushed_interactions(self, opener):
         client = make_client(auto_submit=False, max_queued_bytes=1)

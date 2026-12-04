@@ -104,10 +104,11 @@ if status is None or status["status"] != "running":
 started_at, evaluate_at, ended_at, revisions}`, where each revision (one per fingerprint) has its
 own `status`. It works with either key; with the ingest key the server answers only for experiments
 Squishling reported. It returns `None` for an unknown key, any error or a timeout, and never raises.
-It gives up after 5 seconds (or `request_timeout`, if lower). Each answer is cached per key for 60
-seconds (the server's `Cache-Control: max-age`); a 404, timeout or other failure for 5 seconds.
-Concurrent calls for one key, from any thread, share a request. `aexperiment_status` runs it on a
-worker thread for `asyncio` callers.
+Connecting and each read time out after 5 seconds (or `request_timeout`, if lower), so one request
+can take longer in total; callers waiting on another thread's request stop waiting after 6 seconds.
+Each answer is cached per key for 60 seconds (the server's `Cache-Control: max-age`); a 404,
+timeout or other failure for 5 seconds. Concurrent calls for one key, from any thread, share a
+request. `aexperiment_status` runs it on a worker thread for `asyncio` callers.
 
 The example above treats `None` as "use the champion", the cautious choice, since `None` can't
 tell an unknown key from a failure. Squishling instead keeps running on a 404. To do the same, so

@@ -91,7 +91,7 @@ def serialize_event(expected: ExperimentEventType, event: Any) -> QueuedEvent | 
     except (TypeError, ValueError, RecursionError) as error:
         logger.warning("Dropped a %s event: %s", expected, error)
         return None
-    size = len(encoded.encode("utf-8"))
+    size = len(encoded)  # ensure_ascii output, so characters == UTF-8 bytes
     if size + _BATCH_ENVELOPE_BYTES > MAX_BATCH_BYTES:
         logger.warning(
             "Dropped a %s event: larger than the 10MB request limit", expected

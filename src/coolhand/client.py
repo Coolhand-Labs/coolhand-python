@@ -1249,8 +1249,10 @@ class CoolhandClient:
                     self._queued_bytes += queued.size
             if warn:
                 logger.warning(
-                    "Experiment event queue is full; dropping new events until it "
-                    "drains"
+                    "Experiment event queue is full (%d events, or the "
+                    "max_queued_bytes budget shared with captured logs); dropping "
+                    "new events until it drains",
+                    MAX_QUEUED_EVENTS,
                 )
             if not full and self.config.get("auto_submit"):
                 self._schedule_experiment_drain()

@@ -373,8 +373,10 @@ class ExperimentService(ReadService):
 
         Works with the ingest key, which reads only experiments Squishling reported, as
         well as the private key. Each answer is cached per key for 60 seconds (a 404 or
-        failure for 5), and concurrent calls for one key share a request. The request
-        gives up after 5 seconds (or `request_timeout`, if lower).
+        failure for 5), and concurrent calls for one key share a request. Connecting and
+        each read time out after 5 seconds (or `request_timeout`, if lower), so the
+        request can take longer in total; callers waiting on another thread's request
+        stop waiting after 6 seconds.
 
         Returns:
             `{key, status, started_at, evaluate_at, ended_at, revisions}`, or `None` for

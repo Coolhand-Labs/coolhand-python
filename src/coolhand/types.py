@@ -1,5 +1,6 @@
 """Minimal type definitions for Coolhand."""
 
+from datetime import datetime
 from typing import Any, Literal
 
 from typing_extensions import NotRequired, TypedDict
@@ -646,3 +647,213 @@ class ListStepTemplatesResponse(TypedDict):
 
     step_templates: list[StepTemplate]
     pagination: Pagination
+
+
+# --- Experiments (A/B tests) ---
+
+ExperimentStatus = Literal["running", "concluded", "cancelled"]
+ExperimentOrigin = Literal["detected", "bakeoff", "api", "admin", "squishling"]
+ExperimentKind = Literal[
+    "model", "temperature", "provider", "mixed", "prompt", "bakeoff", "custom"
+]
+# `bakeoff` is listed on responses but can't be registered.
+RegisterExperimentKind = Literal[
+    "model", "temperature", "provider", "mixed", "prompt", "custom"
+]
+ExperimentPrimaryMetric = Literal[
+    "correctness_pass_rate",
+    "feedback",
+    "failures",
+    "correctness_score",
+    "cost",
+    "latency",
+]
+ExperimentVerdict = Literal["winner", "equivalent", "inconclusive"]
+ExperimentArmRole = Literal["champion", "challenger"]
+ExperimentEndStatus = Literal["concluded", "cancelled"]
+ExperimentArmType = Literal[
+    "template", "metadata_tag", "bakeoff_champion", "bakeoff_challenger"
+]
+
+
+class DeclaredExperiment(TypedDict):
+    """The `experiment` tag `with_context` sends on captured logs."""
+
+    key: str
+    arm: str
+    fingerprint: NotRequired[str | None]  # `None` counts as not given
+
+
+class ExperimentArmDeclared(TypedDict):
+    """Send this as `declared` on each log of an arm scored on tagged logs."""
+
+    experiment: DeclaredExperiment
+
+
+class ExperimentArm(TypedDict):
+    key: str
+    name: str
+    role: ExperimentArmRole
+    arm_type: ExperimentArmType
+    template_id: str | None  # Hashid of the template whose traffic is this arm
+    declared: ExperimentArmDeclared | None
+
+
+class ExperimentSummary(TypedDict):
+    """An experiment as `GET /api/v2/experiments` lists it (ISO-8601 UTC timestamps)."""
+
+    id: str  # Hashid
+    key: str
+    name: str
+    hypothesis: str | None
+    kind: ExperimentKind
+    origin: ExperimentOrigin
+    status: ExperimentStatus
+    primary_metric: ExperimentPrimaryMetric
+    workload_id: str | None
+    started_at: str
+    evaluate_at: str
+    ended_at: str | None
+    evaluated_at: str | None
+    verdict: ExperimentVerdict | None
+    recommended_arm_key: str | None
+    arms: list[ExperimentArm]
+
+
+class ExperimentRevision(TypedDict):
+    """One challenger of a Squishling experiment, per fingerprint."""
+
+    fingerprint: str
+    status: ExperimentStatus
+    traffic_percent: float | None  # The challenger's latest share of traffic
+    registered_at: str | None  # The first registration's `sent_at`
+    ended_at: str | None
+
+
+class ExperimentDetail(ExperimentSummary):
+    """One experiment with its last evaluation."""
+
+    # Free-form on the wire: the evaluation `window` and per-metric `metrics`.
+    result: dict[str, Any]
+    revisions: list[ExperimentRevision]  # Oldest first; empty unless Squishling's
+
+
+class ExperimentStatusInfo(TypedDict):
+    """Whether an experiment, and each of its fingerprints, should still run.
+
+    What the ingest key reads from `GET /api/v2/experiments/by_key/{key}`, and a subset
+    of `ExperimentDetail`, so it reads the same whichever key the SDK holds.
+    """
+
+    key: str
+    status: ExperimentStatus
+    started_at: str
+    evaluate_at: str
+    ended_at: str | None
+    revisions: list[ExperimentRevision]
+
+
+class ListExperimentsResponse(TypedDict):
+    """Result of `ExperimentService.list_experiments`."""
+
+    experiments: list[ExperimentSummary]
+    pagination: Pagination
+
+
+class RegisterExperimentArm(TypedDict):
+    """An arm to register. Without a template it is scored on logs tagged with it."""
+
+    key: str
+    role: ExperimentArmRole
+    name: NotRequired[str]
+    template_id: NotRequired[str]  # Hashid
+    template_external_key: NotRequired[str]
+
+
+class ExperimentHypothesis(TypedDict):
+    text: str
+    lowers: NotRequired[list[str]]
+    raises: NotRequired[list[str]]
+    holds: NotRequired[list[str]]
+
+
+class ExperimentWindow(TypedDict):
+    starts_at: NotRequired[str | datetime | None]  # `None`: first registration/exposure
+    ends_at: str | datetime
+
+
+class ExperimentUnit(TypedDict, total=False):
+    kind: Literal["call", "input", "rule"]
+    name: str
+
+
+class ExperimentChallenger(TypedDict, total=False):
+    changed: list[str]
+    settings: dict[str, Any]  # The challenger's own configuration
+
+
+# Squishling's experiment reports, sent through `Coolhand.experiments` exactly as given.
+# Field rules are in the API definition (`POST /api/v2/experiment_events`).
+
+
+class ExperimentRegisteredEvent(TypedDict):
+    """Sent the first time a process reports an exposure at a fingerprint and share."""
+
+    type: Literal["experiment.registered"]
+    experiment_key: str
+    name: NotRequired[str]
+    workload: NotRequired[str]  # The declared workload key
+    fingerprint: str
+    hypothesis: ExperimentHypothesis
+    window: ExperimentWindow
+    unit: NotRequired[ExperimentUnit]
+    traffic_percent: float
+    challenger: ExperimentChallenger
+    squawk_on_end: NotRequired[bool]
+    squishling_version: NotRequired[str]
+    sent_at: str | datetime
+
+
+class ExperimentExposureEvent(TypedDict):
+    """One exposed call, on either arm."""
+
+    type: Literal["experiment.exposure"]
+    experiment_key: str
+    fingerprint: str
+    arm: str
+    unit_bucket: int  # 0-9999
+    traffic_percent: float
+    call_id: str
+    request_ids: NotRequired[list[str]]  # The call's logs' `client_unique_id`s
+    accepted_request_id: NotRequired[str | None]
+    occurred_at: str | datetime
+    facts: NotRequired[dict[str, Any]]  # Up to 8KB of per-call facts
+
+
+class ExperimentEndedEvent(TypedDict):
+    """Sent the first time a process finds the experiment's window closed."""
+
+    type: Literal["experiment.ended"]
+    experiment_key: str
+    fingerprint: str
+    ended_at: str | datetime
+    noticed_at: NotRequired[str | datetime]
+
+
+ExperimentEventType = Literal[
+    "experiment.registered", "experiment.exposure", "experiment.ended"
+]
+
+
+class ExperimentEventResult(TypedDict):
+    """The server's verdict on one event of a batch, in the batch's order.
+
+    Describes the per-event result `POST /api/v2/experiment_events` returns; no SDK
+    method returns it. `Coolhand.experiments` (the experiment event service) only logs
+    rejected events, by name.
+    """
+
+    index: int
+    type: ExperimentEventType | None  # `None` when the event had no known type
+    status: Literal["accepted", "duplicate", "rejected"]  # duplicate: already stored
+    errors: dict[str, list[str]] | None  # For a rejected event: field => messages

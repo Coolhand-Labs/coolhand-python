@@ -327,6 +327,28 @@ categories = help_center.list_help_categories()
 
 Anonymous callers are limited to 30 requests per minute per IP. If `api_key` is passed (or `COOLHAND_API_KEY` is set) it is sent and lifts the limit; a key the server rejects is a `401`. A `Coolhand` instance exposes the same three methods and sends its own key. See [Reading the Help Center](./docs/help-center.md) for parameters, the category filter and errors.
 
+## Experiments (A/B Tests)
+
+Register, read and end A/B tests with your **private** API key, report Squishling's experiment events with the ingest key, and ask whether an experiment should still run:
+
+```python
+from datetime import datetime, timezone
+
+ch.register_experiment(
+    key='checkout-copy',
+    name='Shorter copy',
+    evaluate_at=datetime(2026, 12, 21, tzinfo=timezone.utc),
+    arms=[{'key': 'control', 'role': 'champion'}, {'key': 'short', 'role': 'challenger'}],
+)
+running = ch.list_experiments(status='running')['experiments']
+
+# exposure_event: a Squishling experiment.exposure event dict
+ch.experiments.expose(exposure_event)              # queued and batched, never raises
+status = ch.experiment_status('checkout-copy')     # None on any error
+```
+
+The reads and writes raise `CoolhandAPIError`; the experiment event service (`ch.experiments`) and `experiment_status` never raise. Tag captured calls with an arm via `with_context(experiment={"key": ..., "arm": ...})`. See [Experiments](./docs/experiments.md).
+
 ## Linking Feedback to an Optimization
 
 `link_feedback`, `bulk_link_feedback` (batches of 100) and `unlink_feedback` attach feedback to an optimization as evidence. Private API key required; errors raise `CoolhandAPIError`. See [Linking Feedback](./docs/feedback-links.md).
@@ -392,6 +414,7 @@ See [Verifying Interception in Your Tests](./docs/testing.md) for what it catche
 - [Linking Feedback to an Optimization](./docs/feedback-links.md) — link one or many feedbacks to an optimization as evidence, using the private API key
 - [Reading Templates](./docs/templates.md) — search LLM request templates and fetch a single one, prompt patterns included, using the private API key
 - [Reading Step Templates](./docs/step-templates.md) — list the skills and recurring steps detected in captured agent sessions, with run and efficiency metrics, using the private API key
+- [Experiments (A/B Tests)](./docs/experiments.md) — register, read and end A/B tests, report Squishling's experiment events in batches, check whether an experiment should still run, and tag captured calls with an arm
 - [Declared Workloads and Templates](./docs/declared-workloads.md) — declare the workload/template of captured calls with `with_context`, and create or rename them with `upsert` (private API key)
 - [Examples and live smoke tests](./examples/README.md) — runnable examples, plus `make live-examples` to validate OpenAI and Anthropic calls against real keys
 - [Reading Workloads](./docs/workloads.md) — list workloads with cost and performance metrics over a rolling or explicit window

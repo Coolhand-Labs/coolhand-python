@@ -107,11 +107,11 @@ def _with_query(url: str, filters: dict[str, QueryValue]) -> str:
 
 
 def _timestamp_param(value: datetime | str | None, name: str) -> str | None:
-    """Serialise a `since`/`until` bound for the wire.
+    """Serialise a timestamp for the wire: a query bound, body field or event field.
 
     A `datetime` becomes ISO8601 UTC (naive means UTC); a string is passed through for
-    the server to validate. `urlencode` turns a `+hh:mm` offset in a string into `%2B`,
-    so it never arrives as a space and a 422.
+    the server to validate. In a query string, `urlencode` turns a `+hh:mm` offset into
+    `%2B`, so it never arrives as a space and a 422.
 
     Raises:
         ValueError: If `value` is neither a `datetime` nor a `str`.
@@ -226,26 +226,35 @@ def _by_key_url(base_url: str, endpoint: str, key: str, label: str) -> str:
     return f"{base_url}{endpoint}/by_key/{encoded}"
 
 
-def _put_json(
+def _json_headers(api_key: str | None, *, with_body: bool = True) -> dict[str, str]:
+    """Headers for a JSON request; `api_key=None` sends no `X-API-Key` at all."""
+    headers = {
+        "Accept": "application/json",
+        "User-Agent": f"coolhand-python/{__version__}",
+    }
+    if with_body:
+        headers["Content-Type"] = "application/json"
+    if api_key is not None:
+        headers["X-API-Key"] = api_key
+    return headers
+
+
+def _send_json(
     opener: OpenerDirector,
     url: str,
     payload: dict[str, Any],
     *,
+    method: str,
     api_key: str,
     timeout: float,
     label: str,
 ) -> tuple[int, dict[str, Any]]:
-    """PUT `payload` as JSON; return `(status, body)` or raise `CoolhandAPIError`."""
+    """Send `payload` as JSON; return `(status, body)` or raise `CoolhandAPIError`."""
     request = Request(
         url=url,
         data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Accept": "application/json",
-            "Content-Type": "application/json",
-            "X-API-Key": api_key,
-            "User-Agent": f"coolhand-python/{__version__}",
-        },
-        method="PUT",
+        headers=_json_headers(api_key),
+        method=method,
     )
     try:
         with opener.open(request, timeout=timeout) as response:
@@ -355,18 +364,19 @@ class ReadService:
         """Get the HTTP timeout, in seconds."""
         return self.config["request_timeout"]
 
-    def _get_json(self, url: str) -> tuple[Any, Message]:
-        """GET `url` and parse the JSON body, raising `CoolhandAPIError` on failure."""
-        headers = {
-            "Accept": "application/json",
-            "User-Agent": f"coolhand-python/{__version__}",
-        }
-        if self.api_key or not self._keyless:
-            headers["X-API-Key"] = self.api_key
+    def _get_json(self, url: str, timeout: float | None = None) -> tuple[Any, Message]:
+        """GET `url` and parse the JSON body, raising `CoolhandAPIError` on failure.
+
+        `timeout` overrides the configured request timeout for this call.
+        """
+        sends_key = bool(self.api_key) or not self._keyless
+        headers = _json_headers(self.api_key if sends_key else None, with_body=False)
         request = Request(url=url, headers=headers, method="GET")
 
         try:
-            with self._opener.open(request, timeout=self.timeout) as response:
+            with self._opener.open(
+                request, timeout=self.timeout if timeout is None else timeout
+            ) as response:
                 raw = response.read().decode("utf-8")
                 response_headers = response.headers
         except HTTPError as error:
@@ -387,7 +397,7 @@ class ReadService:
             ) from error
         except ValueError as error:
             # Type only, no chained cause: the original quotes the API key (see
-            # _put_json).
+            # _send_json).
             raise CoolhandAPIError(
                 f"{self._resource_label} request failed: {type(error).__name__}"
             ) from None
@@ -410,9 +420,11 @@ class ReadService:
             )
         return body, headers
 
-    def _get_json_object(self, url: str, what: str) -> tuple[dict[str, Any], Message]:
+    def _get_json_object(
+        self, url: str, what: str, timeout: float | None = None
+    ) -> tuple[dict[str, Any], Message]:
         """`_get_json` for a show endpoint; `what` names it in the error message."""
-        body, headers = self._get_json(url)
+        body, headers = self._get_json(url, timeout)
         if not isinstance(body, dict):
             raise CoolhandAPIError(
                 f"{what} response was not a JSON object: "

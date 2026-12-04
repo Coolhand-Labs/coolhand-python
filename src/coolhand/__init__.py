@@ -14,6 +14,8 @@ from datetime import datetime
 from . import copilot_interceptor, httpx_interceptor
 from .client import CoolhandClient, get_instance, initialize, set_instance
 from .declared_context import with_context
+from .experiment_event_service import ExperimentEventService
+from .experiment_service import ExperimentService
 from .feedback_link_service import FeedbackLinkService
 from .feedback_service import (
     FeedbackService,
@@ -30,6 +32,30 @@ from .template_service import CoolhandAPIError, TemplateService, get_template_se
 from .types import (
     BulkLinkFeedbackResult,
     Config,
+    DeclaredExperiment,
+    ExperimentArm,
+    ExperimentArmDeclared,
+    ExperimentArmRole,
+    ExperimentArmType,
+    ExperimentChallenger,
+    ExperimentDetail,
+    ExperimentEndedEvent,
+    ExperimentEndStatus,
+    ExperimentEventResult,
+    ExperimentEventType,
+    ExperimentExposureEvent,
+    ExperimentHypothesis,
+    ExperimentKind,
+    ExperimentOrigin,
+    ExperimentPrimaryMetric,
+    ExperimentRegisteredEvent,
+    ExperimentRevision,
+    ExperimentStatus,
+    ExperimentStatusInfo,
+    ExperimentSummary,
+    ExperimentUnit,
+    ExperimentVerdict,
+    ExperimentWindow,
     FailureActionableSummary,
     FailureCategory,
     FailureErrorPattern,
@@ -42,6 +68,7 @@ from .types import (
     HelpArticleSummary,
     HelpArticleTocEntry,
     HelpCategory,
+    ListExperimentsResponse,
     ListStepTemplatesResponse,
     LlmMetrics,
     LlmRequestLogContent,
@@ -56,6 +83,8 @@ from .types import (
     OptimizationFeedbackLink,
     Pagination,
     RealizedSavings,
+    RegisterExperimentArm,
+    RegisterExperimentKind,
     RequestData,
     ResponseData,
     SearchHelpArticlesResponse,
@@ -97,6 +126,8 @@ class Coolhand(CoolhandClient):
         self._feedback_link_service = FeedbackLinkService(self.config)
         self._log_service = LogService(self.config)
         self._help_center_docs = HelpCenterDocs(self.config)
+        self._experiment_service = ExperimentService(self.config)
+        self._experiments = ExperimentEventService(self)
 
         # Start monitoring
         self.start_monitoring()
@@ -617,6 +648,160 @@ class Coolhand(CoolhandClient):
         """
         self._feedback_link_service.unlink_feedback(optimization_id, link_id)
 
+    @property
+    def experiment_service(self) -> ExperimentService:
+        """Get the experiment service instance (`ExperimentService`: the private-key
+        reads and writes, and `experiment_status`). The experiment event service is
+        `experiments`."""
+        return self._experiment_service
+
+    @property
+    def experiments(self) -> ExperimentEventService:
+        """The experiment event service (`ExperimentEventService`).
+
+        `register`, `expose` and `ended` queue Squishling's experiment events and
+        return at once. They are batched to Coolhand with this instance's key (the
+        ingest key is enough) and never raise. Pending events are sent by `flush()`
+        and at process exit. Not to be confused with `experiment_service`, which holds
+        the private-key reads and writes.
+        """
+        return self._experiments
+
+    def experiment_status(self, key: str) -> ExperimentStatusInfo | None:
+        """Whether an experiment, and each of its fingerprints, should still run.
+
+        Works with the ingest key, which reads only experiments Squishling reported.
+        Cached per key for 60 seconds (a 404 or failure for 5). See
+        `ExperimentService.experiment_status`.
+
+        Returns:
+            The status, or `None` for an unknown key, any error or a timeout. Never
+            raises.
+        """
+        return self._experiment_service.experiment_status(key)
+
+    async def aexperiment_status(self, key: str) -> ExperimentStatusInfo | None:
+        """Async `experiment_status`, run on a worker thread via `asyncio.to_thread`."""
+        return await self._experiment_service.aexperiment_status(key)
+
+    def list_experiments(
+        self,
+        *,
+        status: ExperimentStatus | None = None,
+        origin: ExperimentOrigin | None = None,
+        kind: ExperimentKind | None = None,
+        workload_id: str | None = None,
+        page: int | None = None,
+        per: int | None = None,
+    ) -> ListExperimentsResponse:
+        """List your experiments (A/B tests), newest first.
+
+        Requires the **private** API key. See `ExperimentService.list_experiments`.
+
+        Returns:
+            A dict with `experiments` and `pagination`, the latter read from the
+            response headers.
+
+        Raises:
+            CoolhandAPIError: On a non-2xx response, with the HTTP status on `status`
+                (`401` for a public key, `422` for an unknown filter value).
+        """
+        return self._experiment_service.list_experiments(
+            status=status,
+            origin=origin,
+            kind=kind,
+            workload_id=workload_id,
+            page=page,
+            per=per,
+        )
+
+    def get_experiment(self, experiment_id: str) -> ExperimentDetail:
+        """Get one experiment by hashid, with its last evaluation (`result`).
+
+        Requires the **private** API key.
+
+        Raises:
+            ValueError: If `experiment_id` is blank or a relative path segment.
+            CoolhandAPIError: On a non-2xx response (`404` for an unknown id or another
+                client's).
+        """
+        return self._experiment_service.get_experiment(experiment_id)
+
+    def get_experiment_by_key(self, key: str) -> ExperimentDetail:
+        """Get one experiment by the key it was registered with.
+
+        Requires the **private** API key; with the ingest key use `experiment_status`.
+
+        Raises:
+            ValueError: If `key` is blank or has an empty, `.` or `..` path segment.
+            CoolhandAPIError: On a non-2xx response (`404` for an unknown key).
+        """
+        return self._experiment_service.get_experiment_by_key(key)
+
+    def register_experiment(
+        self,
+        *,
+        key: str,
+        name: str,
+        evaluate_at: datetime | str,
+        arms: list[RegisterExperimentArm],
+        hypothesis: str | None = None,
+        kind: RegisterExperimentKind | None = None,
+        primary_metric: ExperimentPrimaryMetric | None = None,
+        started_at: datetime | str | None = None,
+        workload_id: str | None = None,
+    ) -> ExperimentDetail:
+        """Register an A/B test for Coolhand to score: 2-10 `arms`, one `champion`.
+
+        Requires the **private** API key. See `ExperimentService.register_experiment`.
+
+        Raises:
+            CoolhandAPIError: On a non-2xx response (`422` with
+                `{"errors": {field: [messages]}}` for an invalid experiment).
+            ValueError: If `evaluate_at` or `started_at` is neither a `datetime`
+                nor a string.
+        """
+        return self._experiment_service.register_experiment(
+            key=key,
+            name=name,
+            evaluate_at=evaluate_at,
+            arms=arms,
+            hypothesis=hypothesis,
+            kind=kind,
+            primary_metric=primary_metric,
+            started_at=started_at,
+            workload_id=workload_id,
+        )
+
+    def update_experiment(
+        self,
+        experiment_id: str,
+        *,
+        name: str | None = None,
+        hypothesis: str | None = None,
+        primary_metric: ExperimentPrimaryMetric | None = None,
+        evaluate_at: datetime | str | None = None,
+        status: ExperimentEndStatus | None = None,
+    ) -> ExperimentDetail:
+        """Change an experiment, or end it with `status="concluded"` / `"cancelled"`.
+
+        Requires the **private** API key. Only the fields given are sent.
+
+        Raises:
+            ValueError: If `experiment_id` is blank or a relative path segment, no
+                field is given, or `evaluate_at` is neither a `datetime` nor a string.
+            CoolhandAPIError: On a non-2xx response (`422` for reopening an ended test,
+                `404` for an unknown id).
+        """
+        return self._experiment_service.update_experiment(
+            experiment_id,
+            name=name,
+            hypothesis=hypothesis,
+            primary_metric=primary_metric,
+            evaluate_at=evaluate_at,
+            status=status,
+        )
+
 
 # Module-level convenience functions
 def status() -> dict:
@@ -683,6 +868,35 @@ __all__ = [
     "acreate_feedback",
     "CoolhandAPIError",
     "BulkLinkFeedbackResult",
+    "DeclaredExperiment",
+    "ExperimentArm",
+    "ExperimentArmDeclared",
+    "ExperimentArmRole",
+    "ExperimentArmType",
+    "ExperimentChallenger",
+    "ExperimentDetail",
+    "ExperimentEndedEvent",
+    "ExperimentEndStatus",
+    "ExperimentEventResult",
+    "ExperimentEventService",
+    "ExperimentEventType",
+    "ExperimentExposureEvent",
+    "ExperimentHypothesis",
+    "ExperimentKind",
+    "ExperimentOrigin",
+    "ExperimentPrimaryMetric",
+    "ExperimentRegisteredEvent",
+    "ExperimentRevision",
+    "ExperimentService",
+    "ExperimentStatus",
+    "ExperimentStatusInfo",
+    "ExperimentSummary",
+    "ExperimentUnit",
+    "ExperimentVerdict",
+    "ExperimentWindow",
+    "ListExperimentsResponse",
+    "RegisterExperimentArm",
+    "RegisterExperimentKind",
     "FeedbackLinkService",
     "OptimizationFeedbackLink",
     "HelpArticle",

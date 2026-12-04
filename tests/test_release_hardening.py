@@ -201,7 +201,7 @@ class TestReadServiceWrapsReadTimeFailures:
         with pytest.raises(CoolhandAPIError):
             service._get_json("https://example.test/x")
 
-    @pytest.mark.parametrize("call_site", ["get_json", "put_json", "feedback_link"])
+    @pytest.mark.parametrize("call_site", ["get_json", "send_json", "feedback_link"])
     def test_malformed_key_value_error_never_reaches_the_traceback(self, call_site):
         """A control character in the key makes http.client raise ValueError quoting
         the whole header value. The wrapped error must neither carry it in its
@@ -209,7 +209,7 @@ class TestReadServiceWrapsReadTimeFailures:
         import traceback
         from urllib.request import Request
 
-        from coolhand._read_service import _put_json
+        from coolhand._read_service import _send_json
         from coolhand.feedback_link_service import FeedbackLinkService
 
         leaked = ValueError("Invalid header value b'sk-abc\\ndef-SECRET'")
@@ -221,8 +221,16 @@ class TestReadServiceWrapsReadTimeFailures:
                 service = ReadService(api_key="k", base_url="https://e.test")
                 service._opener = opener
                 service._get_json(url)
-            elif call_site == "put_json":
-                _put_json(opener, url, {}, api_key="k", timeout=1, label="Workload")
+            elif call_site == "send_json":
+                _send_json(
+                    opener,
+                    url,
+                    {},
+                    method="PUT",
+                    api_key="k",
+                    timeout=1,
+                    label="Workload",
+                )
             else:
                 service = FeedbackLinkService(api_key="k", base_url="https://e.test")
                 service._opener = opener

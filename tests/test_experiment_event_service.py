@@ -69,11 +69,11 @@ def ended(**overrides):
 
 
 def queued(capped=False, size=10, name="e"):
-    return QueuedEvent(json=json.dumps({"name": name}), bytes=size, capped=capped)
+    return QueuedEvent(encoded=json.dumps({"name": name}), size=size, capped=capped)
 
 
 def name_of(event):
-    return json.loads(event.json)["name"]
+    return json.loads(event.encoded)["name"]
 
 
 def response(body=b'{"results": []}', status=202):
@@ -112,8 +112,8 @@ class TestSerializeEvent:
     def test_keeps_the_event_unchanged(self):
         event = exposure(facts={"squished": True})
         result = serialize_event("experiment.exposure", event)
-        assert json.loads(result.json) == event
-        assert result.bytes == len(result.json.encode("utf-8"))
+        assert json.loads(result.encoded) == event
+        assert result.size == len(result.encoded.encode("utf-8"))
         assert result.capped is False
 
     @pytest.mark.parametrize(
@@ -127,12 +127,12 @@ class TestSerializeEvent:
         event = exposure()
         result = serialize_event("experiment.exposure", event)
         event["arm"] = "champion"
-        assert json.loads(result.json)["arm"] == "challenger"
+        assert json.loads(result.encoded)["arm"] == "challenger"
 
     def test_datetimes_are_sent_as_iso8601_utc(self):
         when = datetime(2026, 12, 2, 10, 30, tzinfo=timezone.utc)
         result = serialize_event("experiment.exposure", exposure(occurred_at=when))
-        assert json.loads(result.json)["occurred_at"] == "2026-12-02T10:30:00Z"
+        assert json.loads(result.encoded)["occurred_at"] == "2026-12-02T10:30:00Z"
 
     @pytest.mark.parametrize(
         "event", [registration(), {"experiment_key": KEY}, None, "exposure", []]
@@ -351,6 +351,16 @@ class TestSendBatch:
             '{"unit_bucket": ["out of range"]}'
         )
 
+    def test_the_key_is_masked_in_a_rejected_events_label(self, caplog):
+        opener = MagicMock()
+        opener.open.return_value = response(results("rejected"))
+
+        send([serialize_event("experiment.exposure", exposure("pub-key"))], opener)
+
+        (record,) = caplog.records
+        assert "pub-key" not in record.getMessage()
+        assert "(call_id '[REDACTED]')" in record.getMessage()
+
     @pytest.mark.parametrize("body", [b"", b"not json", b"[]"])
     def test_an_unreadable_result_is_warned_about(self, body, caplog):
         opener = MagicMock()
@@ -511,7 +521,9 @@ class TestClientDelivery:
         for i in range(4):
             service.expose(exposure(f"c{i}"))
 
-        assert [json.loads(e.json)["call_id"] for e in client._experiment_events] == [
+        assert [
+            json.loads(e.encoded)["call_id"] for e in client._experiment_events
+        ] == [
             "c0",
             "c1",
         ]
@@ -530,7 +542,7 @@ class TestClientDelivery:
         service.expose(exposure("a"))
         service.expose(exposure("b"))
         assert len(client._experiment_events) == 1
-        assert client._queued_bytes == next(iter(client._experiment_events)).bytes
+        assert client._queued_bytes == next(iter(client._experiment_events)).size
 
     def test_queued_events_count_against_flushed_interactions(self, opener):
         client = make_client(auto_submit=False, max_queued_bytes=1)

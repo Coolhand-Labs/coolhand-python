@@ -48,8 +48,8 @@ _RETRY_DELAY_SECONDS = 1.0
 
 @dataclass(frozen=True)
 class QueuedEvent:
-    json: str
-    bytes: int
+    encoded: str
+    size: int
     # A registration or ending, which count toward the per-request cap of 50.
     capped: bool
 
@@ -57,10 +57,10 @@ class QueuedEvent:
     def label(self) -> str:
         """Names the event in a rejection warning; the server reports only its index.
 
-        Built from `json` when asked, so a queued event holds nothing that
+        Built from `encoded` when asked, so a queued event holds nothing that
         `max_queued_bytes` doesn't count.
         """
-        event = json.loads(self.json)
+        event = json.loads(self.encoded)
         kind = event.get("type")
         ident = (
             f"call_id {event.get('call_id')!r}"
@@ -100,7 +100,7 @@ def serialize_event(expected: ExperimentEventType, event: Any) -> QueuedEvent | 
         )
         return None
     return QueuedEvent(
-        json=encoded, bytes=size, capped=expected != "experiment.exposure"
+        encoded=encoded, size=size, capped=expected != "experiment.exposure"
     )
 
 
@@ -151,7 +151,7 @@ class PendingEvents:
             if source is None:
                 break
             event = source[0][1]
-            added = event.bytes + (1 if batch else 0)
+            added = event.size + (1 if batch else 0)
             if batch and size + added > MAX_BATCH_BYTES:
                 break
             source.popleft()
@@ -207,7 +207,7 @@ def send_batch(
     batch is safe. A batch that still fails is logged as an error and dropped.
     """
     url = f"{base_url}{EXPERIMENT_EVENTS_ENDPOINT}"
-    body = ('{"events":[' + ",".join(e.json for e in batch) + "]}").encode("utf-8")
+    body = ('{"events":[' + ",".join(e.encoded for e in batch) + "]}").encode("utf-8")
     try:
         try:
             raw = _post(opener, url, body, api_key, timeout)
@@ -243,7 +243,7 @@ def _report_rejected(raw: bytes, batch: list[QueuedEvent], api_key: str) -> None
         else:
             label = f"experiment event {index!r}"
         errors = _mask_key(json.dumps(result.get("errors")), api_key)
-        logger.warning("%s was rejected: %s", label, errors)
+        logger.warning("%s was rejected: %s", _mask_key(label, api_key), errors)
 
 
 class ExperimentEventService:

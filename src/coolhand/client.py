@@ -1239,14 +1239,14 @@ class CoolhandClient:
                 full = len(self._experiment_events) >= MAX_QUEUED_EVENTS or bool(
                     budget
                     and self._queued_bytes
-                    and self._queued_bytes + queued.bytes > budget
+                    and self._queued_bytes + queued.size > budget
                 )
                 warn = full and not self._experiment_queue_full_warned
                 if full:
                     self._experiment_queue_full_warned = True
                 else:
                     self._experiment_events.append(queued)
-                    self._queued_bytes += queued.bytes
+                    self._queued_bytes += queued.size
             if warn:
                 logger.warning(
                     "Experiment event queue is full; dropping new events until it "
@@ -1314,7 +1314,7 @@ class CoolhandClient:
                 finally:
                     with self._state_lock:
                         self._queued_bytes = max(
-                            0, self._queued_bytes - sum(e.bytes for e in batch)
+                            0, self._queued_bytes - sum(e.size for e in batch)
                         )
                 if not drain_all:
                     return

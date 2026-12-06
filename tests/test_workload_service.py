@@ -46,9 +46,14 @@ WORKLOAD_ROW = {
     "id": "j35494sql6yd",
     "name": "Agent Engineering",
     "description": None,
+    "external_key": "agent-engineering",
+    "reporter": None,
     "archived": False,
     "system": False,
     "merged": False,
+    "maturity": "stable",
+    "maturity_override": None,
+    "archive_suggested": False,
     "template_count": 2,
     "draft_template_count": 1,
     "log_count": 160,
@@ -192,6 +197,83 @@ class TestSearchWorkloadsResponse:
         assert caught.value.status is None
 
 
+class TestGetWorkload:
+    def test_targets_the_show_endpoint_with_the_private_key(self):
+        service = build_service(WORKLOAD_ROW)
+
+        service.get_workload("j35494sql6yd")
+
+        request = service._opener.request
+        parsed = urlparse(request.full_url)
+        assert parsed.path == f"{WORKLOADS_ENDPOINT}/j35494sql6yd"
+        assert parsed.query == ""
+        assert request.get_method() == "GET"
+        assert request.get_header("X-api-key") == "test-private-key"
+
+    def test_returns_the_workload_row(self):
+        service = build_service(WORKLOAD_ROW)
+
+        assert service.get_workload("j35494sql6yd") == WORKLOAD_ROW
+
+    def test_url_encodes_the_id(self):
+        service = build_service(WORKLOAD_ROW)
+
+        service.get_workload("a b/c?d#e")
+
+        parsed = urlparse(service._opener.request.full_url)
+        assert parsed.path == f"{WORKLOADS_ENDPOINT}/a%20b%2Fc%3Fd%23e"
+        assert parsed.query == ""
+
+    @pytest.mark.parametrize("workload_id", ["", "   ", "\t"])
+    def test_rejects_a_blank_id(self, workload_id):
+        service = build_service(WORKLOAD_ROW)
+
+        with pytest.raises(ValueError, match="non-empty string"):
+            service.get_workload(workload_id)
+
+        assert service._opener.request is None
+
+    @pytest.mark.parametrize("workload_id", [".", "..", " .. "])
+    def test_rejects_a_dot_segment_that_would_retarget_the_request(self, workload_id):
+        service = build_service(WORKLOAD_ROW)
+
+        with pytest.raises(ValueError, match="relative path segment"):
+            service.get_workload(workload_id)
+
+        assert service._opener.request is None
+
+    def test_rejects_a_non_string_id(self):
+        service = build_service(WORKLOAD_ROW)
+
+        with pytest.raises(ValueError, match="non-empty string"):
+            service.get_workload(123)
+
+    def test_rejects_a_body_that_is_not_an_object(self):
+        service = build_service([WORKLOAD_ROW])
+
+        with pytest.raises(CoolhandAPIError, match="not a JSON object") as caught:
+            service.get_workload("j35494sql6yd")
+
+        assert caught.value.status is None
+
+    @pytest.mark.parametrize(
+        ("status", "body"),
+        [
+            (401, '{"error":"Invalid API key"}'),
+            (404, '{"errors":{"id":["not found"]}}'),
+            (504, '{"errors":{"system":["timed out"]}}'),
+        ],
+    )
+    def test_a_non_2xx_raises_with_the_status_and_body(self, status, body):
+        service = build_service(error=http_error(status, body))
+
+        with pytest.raises(CoolhandAPIError) as caught:
+            service.get_workload("j35494sql6yd")
+
+        assert caught.value.status == status
+        assert body in str(caught.value)
+
+
 class TestErrors:
     @pytest.mark.parametrize(
         ("status", "body"),
@@ -237,3 +319,15 @@ class TestCoolhandDelegation:
 
         assert query_of(instance._workload_service._opener.request) == ALL_QUERY
         assert result["workloads"] == [WORKLOAD_ROW]
+
+    def test_get_workload_delegates(self, mock_config, reset_global_instance):
+        instance = Coolhand(config=mock_config)
+        instance._workload_service._opener = FakeOpener(
+            response=FakeResponse(WORKLOAD_ROW)
+        )
+
+        workload = instance.get_workload("j35494sql6yd")
+
+        parsed = urlparse(instance._workload_service._opener.request.full_url)
+        assert parsed.path == f"{WORKLOADS_ENDPOINT}/j35494sql6yd"
+        assert workload == WORKLOAD_ROW

@@ -2,7 +2,8 @@
 
 `search_workloads` lists your workloads, the groups of prompt templates that make up one
 task or agent, optionally with a cost and performance `metrics` rollup per workload, via
-`GET /api/v2/workloads`. It is read-only, and there is no per-workload endpoint.
+`GET /api/v2/workloads`. `get_workload(id)` fetches one by its hashid via
+`GET /api/v2/workloads/{id}`. Both are read-only.
 
 It requires your **private** API key. The public key is write-only on this API and is
 rejected exactly like an invalid key.
@@ -73,9 +74,14 @@ A `SearchWorkloadsResponse` — a dict with `workloads` (ordered by name) and `p
             "id": "j35494sql6yd",          # hashid
             "name": "Agent Engineering",
             "description": None,
+            "external_key": "agent-engineering",  # None unless declared by key
+            "reporter": None,
             "archived": False,
             "system": False,
             "merged": False,
+            "maturity": "stable",           # development | maturing | stable | dormant; None until calculated
+            "maturity_override": None,      # development | maturing | stable; set in the dashboard, wins over maturity
+            "archive_suggested": False,     # True once dormant for over a week
             "template_count": 2,            # active templates
             "draft_template_count": 1,
             "log_count": 160,               # every log on any of its templates
@@ -103,6 +109,19 @@ rows returned.
 exceed the sum of the templates' own `log_count`, which counts only directly-collected
 client logs.
 
+## `get_workload(workload_id)`
+
+```python
+workload = ch.get_workload("j35494sql6yd")
+workload["name"]  # "Agent Engineering"
+```
+
+`workload_id` is the workload hashid, the `id` from `search_workloads`. Returns one
+`WorkloadSummary` with the same fields as a list row, except there is no `metrics` or
+`templates` (those are list-only). It is not filtered beyond ownership: archived and
+system workloads are returned too. A blank id or a bare `.`/`..` raises `ValueError`
+before any request is made.
+
 ## Errors
 
 Raises `CoolhandAPIError` on any non-2xx response, with the HTTP status on `.status` and
@@ -111,8 +130,9 @@ the server's body in the message (`{"errors": {"<field>": ["msg"]}}` on a `422`)
 | Status | When |
 |---|---|
 | `401` | No API key, an invalid key, or the public key (which cannot read) |
+| `404` | `get_workload` only: the id does not exist or belongs to another client (existence is not disclosed) |
 | `422` | A malformed `since`/`until`, a `since` not before `until`, a window over 365 days, or a bad `days_back`. The window is only checked when `include_metrics` is set |
-| `504` | An aggregate exceeded the server's statement timeout. Retryable: narrow with `search` or a smaller `per` |
+| `504` | An aggregate exceeded the server's statement timeout. Retryable: narrow `search_workloads` with `search` or a smaller `per`; `get_workload` has nothing to narrow, so retry as is |
 
 A `since` or `until` that is neither a `datetime` nor a string raises `ValueError`
 before any request is made. `.status` is `None` on a transport failure or a non-JSON

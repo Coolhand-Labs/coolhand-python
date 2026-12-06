@@ -1,18 +1,19 @@
 """Read and upsert access to the workloads endpoint.
 
-Wraps `GET /api/v2/workloads` and `PUT /api/v2/workloads/by_key/{key}`. Both require
-the client's **private** API key — the public key is write-only on this API and is
-rejected exactly like an invalid one. There is no per-workload read endpoint.
+Wraps `GET /api/v2/workloads`, `GET /api/v2/workloads/{id}` and
+`PUT /api/v2/workloads/by_key/{key}`. All require the client's **private** API key — the
+public key is write-only on this API and is rejected exactly like an invalid one.
 """
 
 import asyncio
 from datetime import datetime
-from typing import Any
+from typing import Any, cast
 
 from ._read_service import (
     QueryValue,
     ReadService,
     _by_key_url,
+    _encode_path_id,
     _pagination_from_headers,
     _put_json,
     _window_filters,
@@ -115,6 +116,40 @@ class WorkloadService(ReadService):
             "workloads": workloads,
             "pagination": _pagination_from_headers(headers, page, per),
         }
+
+    def get_workload(self, workload_id: str) -> WorkloadSummary:
+        """Get a single workload by hashid.
+
+        Unlike `search_workloads`, this applies no filtering beyond client ownership: an
+        archived or system workload is reachable by id with no opt-in flag. It has the
+        fields of a `search_workloads` row, without the list-only `metrics` and
+        `templates`.
+
+        Args:
+            workload_id: The workload hashid, i.e. the `id` field from
+                `search_workloads`.
+
+        Returns:
+            The workload.
+
+        Raises:
+            ValueError: If `workload_id` is blank, not a string, or a relative path
+                segment. Raised before any request is made.
+            CoolhandAPIError: On a non-2xx response, with `status` set — `401` for a
+                missing/invalid/public key, `404` for an unknown id *or* one belonging
+                to another client (existence is not disclosed, so this is never a
+                `403`), and `504` on a statement timeout, which is retryable as is.
+                Also raised, with `status` left `None`, on a transport failure or a
+                non-JSON-object body.
+        """
+        encoded_id = _encode_path_id(workload_id, "workload_id", "get_workload")
+        url = f"{self.config['base_url']}{WORKLOADS_ENDPOINT}/{encoded_id}"
+
+        body, _headers = self._get_json_object(url, "Workload")
+
+        workload = cast(WorkloadSummary, body)
+        self._log(f"Fetched workload {workload.get('id', 'unknown')}")
+        return workload
 
     def upsert(
         self,

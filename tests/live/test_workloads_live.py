@@ -13,7 +13,8 @@ from coolhand import CoolhandAPIError, WorkloadService
 from .live_env import LIVE_API_KEY, assert_metrics_shape
 from .live_env import live_service as _live_service
 
-MATURITIES = {"development", "maturing", "stable"}
+MATURITY_OVERRIDES = {"development", "maturing", "stable"}
+MATURITIES = MATURITY_OVERRIDES | {"dormant"}
 
 
 def live_service(api_key: str = LIVE_API_KEY) -> WorkloadService:
@@ -34,8 +35,8 @@ def assert_workload_shape(workload: dict) -> None:
     )
     for field in ["external_key", "reporter"]:
         assert workload[field] is None or isinstance(workload[field], str)
-    assert workload["maturity"] in MATURITIES | {None, "dormant"}
-    assert workload["maturity_override"] in MATURITIES | {None}
+    assert workload["maturity"] in MATURITIES | {None}
+    assert workload["maturity_override"] in MATURITY_OVERRIDES | {None}
     assert isinstance(workload["archive_suggested"], bool)
 
 

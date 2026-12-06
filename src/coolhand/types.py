@@ -251,15 +251,25 @@ class WorkloadTemplate(TypedDict, total=False):
     system_prompt_pattern: str | None
 
 
+WorkloadMaturity = Literal["development", "maturing", "stable", "dormant"]
+# `maturity_override` is set in the dashboard and can never be `dormant`.
+WorkloadMaturityOverride = Literal["development", "maturing", "stable"]
+
+
 class WorkloadSummary(TypedDict, total=False):
-    """A workload as rendered by `GET /api/v2/workloads`."""
+    """A workload row, as `GET /api/v2/workloads` and `.../workloads/{id}` render it."""
 
     id: str  # The workload hashid (a string, never the integer primary key)
     name: str
     description: str | None
+    external_key: str | None  # The key from `upsert`; null if never declared by key
+    reporter: str | None
     archived: bool
     system: bool
     merged: bool
+    maturity: WorkloadMaturity | None  # Null until first calculated
+    maturity_override: WorkloadMaturityOverride | None  # Wins over `maturity`
+    archive_suggested: bool  # True once dormant for over a week
     template_count: int  # Active templates
     draft_template_count: int
     # Every log attached to any of the workload's templates, all generators, so it can

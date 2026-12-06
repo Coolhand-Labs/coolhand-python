@@ -69,6 +69,8 @@ from .types import (
     StepTemplateToolStat,
     StepTemplateTurnStats,
     StepTemplateType,
+    WorkloadMaturity,
+    WorkloadMaturityOverride,
     WorkloadSavings,
     WorkloadSummary,
     WorkloadTemplate,
@@ -369,6 +371,26 @@ class Coolhand(CoolhandClient):
             page=page,
             per=per,
         )
+
+    def get_workload(self, workload_id: str) -> WorkloadSummary:
+        """Get a single workload by hashid.
+
+        Requires the **private** API key. Archived and system workloads are reachable
+        here by id with no opt-in flag. Returns the same fields as a `search_workloads`
+        row, without `metrics` or `templates`.
+
+        Args:
+            workload_id: The workload hashid, i.e. the `id` field from
+                `search_workloads`.
+
+        Raises:
+            ValueError: If `workload_id` is blank, not a string, or a relative path
+                segment.
+            CoolhandAPIError: On a non-2xx response, with the HTTP status on `status`
+                (`404` for an unknown id or one belonging to another client; `504`
+                is retryable as is).
+        """
+        return self._workload_service.get_workload(workload_id)
 
     @property
     def savings_service(self) -> SavingsService:
@@ -719,6 +741,8 @@ __all__ = [
     "StepTemplateTurnStats",
     "StepTemplateType",
     "TemplateService",
+    "WorkloadMaturity",
+    "WorkloadMaturityOverride",
     "WorkloadSavings",
     "WorkloadService",
     "WorkloadSummary",

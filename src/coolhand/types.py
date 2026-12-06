@@ -2,7 +2,7 @@
 
 from typing import Any, Literal
 
-from typing_extensions import NotRequired, TypedDict
+from typing_extensions import NotRequired, Required, TypedDict
 
 
 class RequestData(TypedDict, total=False):
@@ -374,6 +374,44 @@ class SearchHelpArticlesResponse(TypedDict):
 
     articles: list[HelpArticleSummary]
     pagination: Pagination
+
+
+class ModelCatalogEntry(TypedDict, total=False):
+    """A model as listed by `GET /api/v2/inference_apis`.
+
+    Only the fields the SDK knows about are typed; the server may send more, and a
+    field other than `slug` may be absent or `None` for a model it does not apply to.
+    """
+
+    slug: Required[str]  # Always present on a listed row; pass to `get_model`
+    source_api: str  # The inference API the model is served by
+    provider: str | None
+    model: str
+    display_name: str | None
+    model_type: str | None
+    size_tier: str | None
+    context_window: int | None
+    max_output_tokens: int | None
+    per_input_cost_per_token: float | None  # USD
+    per_output_cost_per_token: float | None  # USD
+    weights_access: str | None
+    weights_license: str | None
+    knowledge_cutoff: str | None
+    deprecated_at: str | None  # ISO-8601 UTC; None for a current model
+    updated_at: str | None
+
+
+class ModelDetail(ModelCatalogEntry, total=False):
+    """One model from `GET /api/v2/inference_apis/{slug}`.
+
+    The listing fields plus the full record. The nested shapes are not pinned down by
+    the SDK, so they stay open-ended.
+    """
+
+    pricing_tiers: list[dict[str, Any]]  # e.g. long-context rates
+    edge_model: dict[str, Any] | None
+    downstep_model: dict[str, Any] | None
+    history: list[dict[str, Any]]
 
 
 # The only `order` value GET /api/v2/llm_request_logs accepts; anything else is a 422.

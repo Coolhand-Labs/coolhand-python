@@ -41,6 +41,8 @@ test:
 # COOLHAND_LIVE_BASE_URL, and the module is skipped without either; its private-key tests
 # (list, get, get by key, register, update) also need COOLHAND_LIVE_API_KEY. See
 # tests/live/test_experiments_live.py.
+# The optimization live tests need only COOLHAND_LIVE_BASE_URL (the key-gated ones skip
+# without COOLHAND_LIVE_API_KEY); see tests/live/test_optimizations_live.py.
 test-live:
 	$(UV_RUN) pytest tests/live
 

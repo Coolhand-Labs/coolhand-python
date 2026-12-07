@@ -241,6 +241,133 @@ class BulkLinkFeedbackResult(TypedDict):
     not_found: list[str]  # Unknown, malformed and other-client ids
 
 
+OptimizationStatus = Literal["draft", "proposed", "dismissed", "completed", "queued"]
+
+OptimizationType = Literal[
+    "improvement",
+    "suggestion",
+    "setup",
+    "error_fix",
+    "operational",
+    "wildcard_report",
+]
+
+OptimizationCategory = Literal[
+    "cost_reduction",
+    "quality_improvement",
+    "maintenance",
+    "feature_suggestion",
+    "best_practices",
+    "model_deprecation",
+    "system_one_migration",
+    "task_decomposition",
+    "runtime_tool_install",
+]
+
+# How a completed optimization was completed: "detected" = seen in LLM traffic;
+# "fixed_by_client" = an agent or person reported it, or the fix was found already
+# merged in the client's repository; "merged_change_suggestion" = a Coolhand change
+# suggestion was merged; "manual" = completed by hand.
+OptimizationCompletionSource = Literal[
+    "detected", "fixed_by_client", "merged_change_suggestion", "manual"
+]
+
+OptimizationSortBy = Literal["impact_desc", "complexity_asc", "created_at_desc"]
+
+
+class OptimizationPerson(TypedDict):
+    """A user or Coolhand staff member (`coolhand`) named on an optimization."""
+
+    name: str
+    type: Literal["user", "coolhand"]
+
+
+class OptimizationAssignment(TypedDict):
+    """Who said they are working on a proposed optimization.
+
+    Only a hint: check `stale` before relying on it.
+    """
+
+    assigned_to: OptimizationPerson
+    assigned_at: str  # ISO-8601 UTC
+    days_ago: int
+    stale: bool  # True once unresolved for 7 days or more
+    work_item_url: NotRequired[str]
+
+
+class OptimizationWarning(TypedDict):
+    """An annotation that needs a reviewer's attention.
+
+    Only `kind`, `message` and `created_at` are always there; the rest depend on `kind`.
+    `cross_workload_link` carries `reason`, `feedback_ids` and `feedback_workload_ids`;
+    `pr_closed_unmerged` carries `pr_url`. The server may add kinds, so `kind` is not a
+    closed set.
+    """
+
+    kind: str
+    message: str
+    created_at: str  # ISO-8601 UTC
+    reason: NotRequired[str]
+    feedback_ids: NotRequired[list[str]]  # Feedback hashids
+    feedback_workload_ids: NotRequired[list[str]]  # Workload hashids
+    pr_url: NotRequired[str]
+
+
+class Optimization(TypedDict):
+    """An optimization from `GET /api/v2/optimizations`.
+
+    The always-present fields come first; the nullable ones are `None`, never absent.
+    Every field after them is OMITTED from the JSON, never `None`, when it does not
+    apply, so each is `NotRequired` rather than nullable.
+    """
+
+    id: str  # Hashid
+    title: str
+    status: OptimizationStatus
+    optimization_type: OptimizationType
+    category: OptimizationCategory | None
+    complexity: str | None  # low_complexity, medium_complexity or high_complexity
+    impact: str | None  # low_impact, medium_impact or high_impact
+    client_name: str | None
+    template_id: str | None  # Template hashid
+    template_name: str | None
+    workload_name: str | None
+    created_at: str  # ISO-8601 UTC
+
+    optimization_thesis: NotRequired[str]
+    dismissal_explanation: NotRequired[str]
+    # not_relevant, already_done, wrong_analysis, insufficient_context, too_risky,
+    # not_now or other.
+    reason_code: NotRequired[str]
+    dismissed_by: NotRequired[OptimizationPerson]
+    dismissed_at: NotRequired[str]  # ISO-8601 UTC; only while "dismissed"
+    reopen_explanation: NotRequired[str]
+    reopened_at: NotRequired[str]  # ISO-8601 UTC
+    warnings: NotRequired[list[OptimizationWarning]]
+    pr_number: NotRequired[int]
+    pr_url: NotRequired[str]
+    assignment: NotRequired[OptimizationAssignment]
+    work_item_url: NotRequired[str]  # Only while "completed"
+    completion_note: NotRequired[str]
+    completed_by: NotRequired[OptimizationPerson]
+    # Only while "completed".
+    completion_source: NotRequired[OptimizationCompletionSource]
+    completed_at: NotRequired[str]  # ISO-8601 UTC; only while "completed"
+
+
+class OptimizationDetail(Optimization):
+    """An optimization from `GET /api/v2/optimizations/{id}`, plus a brief."""
+
+    agent_instructions: NotRequired[str]  # Markdown; only while "proposed"
+
+
+class ListOptimizationsResponse(TypedDict):
+    """Result of `OptimizationService.list_optimizations`."""
+
+    optimizations: list[Optimization]
+    pagination: Pagination
+
+
 class WorkloadTemplate(TypedDict, total=False):
     """One of a workload's active templates, as embedded by `include_templates`."""
 

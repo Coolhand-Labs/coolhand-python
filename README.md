@@ -263,6 +263,19 @@ step_template['metrics']['notes']
 
 `get_log(..., include_turn_metrics=True)` adds the per-turn breakdown of a captured agent session as `turn_metrics`. Errors raise `CoolhandAPIError` with the HTTP status on `.status`. See [Reading Step Templates](./docs/step-templates.md) for the parameters, `metrics` fields and errors.
 
+## Reading Optimizations
+
+`list_optimizations` and `get_optimization` read Coolhand's recommendations for cheaper, faster or better prompts and workflows, including how each one ended (`completion_source`, `completed_at`, `dismissed_at`). They are read-only and need your **private** API key:
+
+```python
+result = ch.list_optimizations(status='completed')
+result['optimizations'][0]['completion_source']  # 'detected' | 'fixed_by_client' | 'merged_change_suggestion' | 'manual'
+
+optimization = ch.get_optimization(result['optimizations'][0]['id'])
+```
+
+Fields that do not apply to an optimization are absent, not `None`. Errors raise `CoolhandAPIError` with the HTTP status on `.status`. See [Reading Optimizations](./docs/optimizations.md) for the parameters, fields and errors.
+
 ## Declaring Workloads and Templates
 
 If you already know which workload and template an LLM call belongs to, declare it with `with_context` and the server skips template matching for those calls:
@@ -392,6 +405,7 @@ See [Verifying Interception in Your Tests](./docs/testing.md) for what it catche
 - [Linking Feedback to an Optimization](./docs/feedback-links.md) — link one or many feedbacks to an optimization as evidence, using the private API key
 - [Reading Templates](./docs/templates.md) — search LLM request templates and fetch a single one, prompt patterns included, using the private API key
 - [Reading Step Templates](./docs/step-templates.md) — list the skills and recurring steps detected in captured agent sessions, with run and efficiency metrics, using the private API key
+- [Reading Optimizations](./docs/optimizations.md) — list and fetch Coolhand's optimization recommendations, including how each was completed or dismissed, using the private API key
 - [Declared Workloads and Templates](./docs/declared-workloads.md) — declare the workload/template of captured calls with `with_context`, and create or rename them with `upsert` (private API key)
 - [Examples and live smoke tests](./examples/README.md) — runnable examples, plus `make live-examples` to validate OpenAI and Anthropic calls against real keys
 - [Reading Workloads](./docs/workloads.md) — list workloads with cost and performance metrics over a rolling or explicit window

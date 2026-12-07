@@ -24,6 +24,7 @@ from .feedback_service import (
 from .help_center_docs import HelpCenterDocs
 from .httpx_interceptor import DEFAULT_EXCLUDE_API_PATTERNS, DEFAULT_INTERCEPT_ADDRESSES
 from .log_service import LogService
+from .optimization_service import OptimizationService
 from .savings_service import SavingsService
 from .step_template_service import StepTemplateService
 from .template_service import CoolhandAPIError, TemplateService, get_template_service
@@ -42,6 +43,7 @@ from .types import (
     HelpArticleSummary,
     HelpArticleTocEntry,
     HelpCategory,
+    ListOptimizationsResponse,
     ListStepTemplatesResponse,
     LlmMetrics,
     LlmRequestLogContent,
@@ -53,7 +55,17 @@ from .types import (
     LlmRequestTemplateStatus,
     LlmRequestTemplateSummary,
     LogPagination,
+    Optimization,
+    OptimizationAssignment,
+    OptimizationCategory,
+    OptimizationCompletionSource,
+    OptimizationDetail,
     OptimizationFeedbackLink,
+    OptimizationPerson,
+    OptimizationSortBy,
+    OptimizationStatus,
+    OptimizationType,
+    OptimizationWarning,
     Pagination,
     RealizedSavings,
     RequestData,
@@ -92,6 +104,7 @@ class Coolhand(CoolhandClient):
         self._feedback_service = FeedbackService(self.config)
         self._template_service = TemplateService(self.config)
         self._step_template_service = StepTemplateService(self.config)
+        self._optimization_service = OptimizationService(self.config)
         self._workload_service = WorkloadService(self.config)
         self._savings_service = SavingsService(self.config)
         self._feedback_link_service = FeedbackLinkService(self.config)
@@ -325,6 +338,73 @@ class Coolhand(CoolhandClient):
         return self._step_template_service.get_step_template(
             step_template_id, include_metrics=include_metrics
         )
+
+    @property
+    def optimization_service(self) -> OptimizationService:
+        """Get the optimization service instance."""
+        return self._optimization_service
+
+    def list_optimizations(
+        self,
+        *,
+        status: OptimizationStatus | None = None,
+        optimization_type: OptimizationType | None = None,
+        category: OptimizationCategory | None = None,
+        template_id: str | None = None,
+        workload_id: str | None = None,
+        optimization_id: str | None = None,
+        search: str | None = None,
+        days_back: int | None = None,
+        sort_by: OptimizationSortBy | None = None,
+        page: int | None = None,
+        per: int | None = None,
+    ) -> ListOptimizationsResponse:
+        """List your optimizations, Coolhand's recommendations, highest impact first.
+
+        Requires the **private** API key. Fields that do not apply to an optimization
+        (e.g. `completed_at` on a proposed one) are absent, not `None`.
+
+        See `OptimizationService.list_optimizations` for the full filter and error
+        reference.
+
+        Returns:
+            A dict with `optimizations` and `pagination`, the latter read from the
+            response headers.
+
+        Raises:
+            CoolhandAPIError: On a non-2xx response, with the HTTP status on `status`
+                (`404` for an id filter that is not yours, `422` for an invalid filter
+                value). A `504` is expected and retryable rather than a bug.
+        """
+        return self._optimization_service.list_optimizations(
+            status=status,
+            optimization_type=optimization_type,
+            category=category,
+            template_id=template_id,
+            workload_id=workload_id,
+            optimization_id=optimization_id,
+            search=search,
+            days_back=days_back,
+            sort_by=sort_by,
+            page=page,
+            per=per,
+        )
+
+    def get_optimization(self, optimization_id: str) -> OptimizationDetail:
+        """Get one optimization by hashid.
+
+        Requires the **private** API key. Same shape as a list item, plus
+        `agent_instructions` while it is "proposed".
+
+        Args:
+            optimization_id: The `id` from `list_optimizations`.
+
+        Raises:
+            ValueError: If `optimization_id` is blank or a relative path segment.
+            CoolhandAPIError: On a non-2xx response, with the HTTP status on `status`
+                (`404` for an unknown id or one belonging to another client).
+        """
+        return self._optimization_service.get_optimization(optimization_id)
 
     @property
     def workload_service(self) -> WorkloadService:
@@ -684,7 +764,18 @@ __all__ = [
     "CoolhandAPIError",
     "BulkLinkFeedbackResult",
     "FeedbackLinkService",
+    "Optimization",
+    "OptimizationAssignment",
+    "OptimizationCategory",
+    "OptimizationCompletionSource",
+    "OptimizationDetail",
     "OptimizationFeedbackLink",
+    "OptimizationPerson",
+    "OptimizationService",
+    "OptimizationSortBy",
+    "OptimizationStatus",
+    "OptimizationType",
+    "OptimizationWarning",
     "HelpArticle",
     "HelpArticleKind",
     "HelpArticleSummary",
@@ -699,6 +790,7 @@ __all__ = [
     "LlmRequestTemplateDetail",
     "LlmRequestTemplateStatus",
     "LlmRequestTemplateSummary",
+    "ListOptimizationsResponse",
     "ListStepTemplatesResponse",
     "LogPagination",
     "LogService",

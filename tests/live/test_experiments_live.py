@@ -248,6 +248,47 @@ class TestPrivateKeyLive:
         assert len(result["experiments"]) <= 2
         assert result["pagination"]["per_page"] == 2
 
+    def test_q_searches_the_key_and_name_and_listed_arms_have_no_live(self):
+        service = live_experiment_service(LIVE_API_KEY)
+        listed = service.list_experiments(per=1)["experiments"]
+        if not listed:
+            pytest.fail("The live client has no experiments to read.")
+        summary = listed[0]
+
+        found = service.list_experiments(q=summary["key"].upper())["experiments"]
+        assert summary["id"] in [experiment["id"] for experiment in found]
+        for experiment in found:
+            for arm in experiment["arms"]:
+                assert "live" not in arm
+
+        missing = f"no-such-experiment-{secrets.token_hex(6)}"
+        assert service.list_experiments(q=missing)["experiments"] == []
+
+    def test_the_detail_carries_each_arms_live_traffic_by_id_and_by_key(self):
+        service = live_experiment_service(LIVE_API_KEY)
+        listed = service.list_experiments(per=1)["experiments"]
+        if not listed:
+            pytest.fail("The live client has no experiments to read.")
+        summary = listed[0]
+
+        for detail in (
+            service.get_experiment(summary["id"]),
+            service.get_experiment_by_key(summary["key"]),
+        ):
+            assert detail["arms"]
+            for arm in detail["arms"]:
+                live = arm["live"]
+                assert isinstance(live["as_of"], str)
+                assert live["exposures"] is None or isinstance(live["exposures"], int)
+                assert isinstance(live["calls"], int)
+                assert isinstance(live["failures"], int)
+                for stat in (live["cost"], live["latency_ms"]):
+                    assert isinstance(stat["n"], int)
+                    for field in ("total", "mean", "coverage"):
+                        assert stat[field] is None or isinstance(
+                            stat[field], (int, float)
+                        )
+
     def test_an_unknown_status_filter_is_a_422(self):
         with pytest.raises(CoolhandAPIError) as excinfo:
             live_experiment_service(LIVE_API_KEY).list_experiments(

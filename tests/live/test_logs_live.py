@@ -4,6 +4,7 @@ Nothing here is mocked. Run it with `make test-live` (the environment it needs i
 described in `test_templates_live.py`). Every request is read-only.
 """
 
+import secrets
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -138,6 +139,26 @@ class TestSearchLogsLive:
         )["logs"]
 
         assert logs == []
+
+    def test_experiment_filters_narrow_to_the_tagged_logs(self):
+        service = live_service()
+        unknown = f"no-such-experiment-{secrets.token_hex(6)}"
+
+        assert (
+            service.search_logs(experiment_key=unknown, per=5, **WINDOW)["logs"] == []
+        )
+        assert (
+            service.search_logs(
+                experiment_key=unknown, experiment_arm="challenger", per=5, **WINDOW
+            )["logs"]
+            == []
+        )
+        assert (
+            service.search_logs(
+                experiment_arm=f"no-such-arm-{secrets.token_hex(6)}", per=5, **WINDOW
+            )["logs"]
+            == []
+        )
 
     def test_include_prompts_adds_the_prompt_fields(self):
         logs = live_service().search_logs(include_prompts=True, per=3, **WINDOW)["logs"]

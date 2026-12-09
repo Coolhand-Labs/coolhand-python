@@ -699,9 +699,42 @@ class ExperimentArm(TypedDict):
     declared: ExperimentArmDeclared | None
 
 
-class ExperimentSummary(TypedDict):
-    """An experiment as `GET /api/v2/experiments` lists it (ISO-8601 UTC timestamps)."""
+class ExperimentLiveStat(TypedDict):
+    """What one metric of `ExperimentArmLive` counted."""
 
+    n: int  # Calls counted: successful ones with a price (cost) or a latency
+    total: float | None  # Sum over those calls; None when there are none
+    mean: float | None
+    # Share (0 to 1) of the arm's successful calls that carry the value, so a gap in
+    # what was captured shows here; None when there are no successful calls
+    coverage: float | None
+
+
+class ExperimentArmLive(TypedDict):
+    """An arm's traffic so far, counted from its logs the way the next score will.
+
+    Only the experiment detail carries it (ISO-8601 UTC timestamps), not the list.
+    """
+
+    as_of: str  # When this was computed
+    # Exposures Squishling reported for the arm: None unless the experiment comes from
+    # Squishling, and 0 means registered but none received yet
+    exposures: int | None
+    first_exposure_at: str | None
+    latest_exposure_at: str | None
+    calls: int  # The arm's logs as the score counts them
+    failures: int
+    cost: ExperimentLiveStat
+    latency_ms: ExperimentLiveStat
+
+
+class ExperimentDetailArm(ExperimentArm):
+    """An arm as the experiment detail returns it, with its `live` traffic."""
+
+    live: ExperimentArmLive
+
+
+class _ExperimentFields(TypedDict):
     id: str  # Hashid
     key: str
     name: str
@@ -717,6 +750,14 @@ class ExperimentSummary(TypedDict):
     evaluated_at: str | None
     verdict: ExperimentVerdict | None
     recommended_arm_key: str | None
+
+
+class ExperimentSummary(_ExperimentFields):
+    """An experiment as `GET /api/v2/experiments` lists it (ISO-8601 UTC timestamps).
+
+    Its arms do not carry `live`; the detail's do.
+    """
+
     arms: list[ExperimentArm]
 
 
@@ -730,8 +771,10 @@ class ExperimentRevision(TypedDict):
     ended_at: str | None
 
 
-class ExperimentDetail(ExperimentSummary):
-    """One experiment with its last evaluation."""
+class ExperimentDetail(_ExperimentFields):
+    """One experiment with its last evaluation and each arm's `live` traffic."""
+
+    arms: list[ExperimentDetailArm]
 
     # Free-form on the wire: the evaluation `window` and per-metric `metrics`.
     result: dict[str, Any]

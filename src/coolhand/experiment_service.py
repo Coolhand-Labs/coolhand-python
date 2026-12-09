@@ -163,6 +163,7 @@ class ExperimentService(ReadService):
         origin: ExperimentOrigin | None = None,
         kind: ExperimentKind | None = None,
         workload_id: str | None = None,
+        q: str | None = None,
         page: int | None = None,
         per: int | None = None,
     ) -> ListExperimentsResponse:
@@ -174,6 +175,8 @@ class ExperimentService(ReadService):
             kind: "model", "temperature", "provider", "mixed", "prompt", "bakeoff" or
                 "custom".
             workload_id: Workload hashid.
+            q: Case-insensitive substring of the experiment key or name. Blank is
+                ignored by the server.
             page: Page number, 1-based.
             per: Page size (default 25, max 100, both enforced server-side).
 
@@ -192,6 +195,7 @@ class ExperimentService(ReadService):
             "origin": origin,
             "kind": kind,
             "workload_id": workload_id,
+            "q": q,
             "page": page,
             "per": per,
         }
@@ -209,6 +213,9 @@ class ExperimentService(ReadService):
     def get_experiment(self, experiment_id: str) -> ExperimentDetail:
         """Get one experiment by hashid, with its last evaluation and `revisions`.
 
+        Each arm carries `live`, its traffic so far (see `ExperimentArmLive`); the list
+        does not.
+
         Raises:
             ValueError: If `experiment_id` is blank, not a string, or a relative path
                 segment, before any request is made.
@@ -224,8 +231,9 @@ class ExperimentService(ReadService):
     def get_experiment_by_key(self, key: str) -> ExperimentDetail:
         """Get one experiment by the key it was registered with.
 
-        Same body as `get_experiment` with the private key. With the ingest key the
-        server returns only the status fields; use `experiment_status` for that.
+        Same body as `get_experiment` (each arm's `live` included) with the private
+        key. With the ingest key the server returns only the status fields; use
+        `experiment_status` for that.
 
         Raises:
             ValueError: If `key` is blank or has an empty, `.` or `..` path segment

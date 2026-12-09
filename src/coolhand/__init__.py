@@ -14,6 +14,7 @@ from datetime import datetime
 from . import copilot_interceptor, httpx_interceptor
 from .client import CoolhandClient, get_instance, initialize, set_instance
 from .declared_context import with_context
+from .experiment_service import ExperimentService
 from .feedback_link_service import FeedbackLinkService
 from .feedback_service import (
     FeedbackService,
@@ -30,6 +31,25 @@ from .template_service import CoolhandAPIError, TemplateService, get_template_se
 from .types import (
     BulkLinkFeedbackResult,
     Config,
+    ExperimentArm,
+    ExperimentArmRole,
+    ExperimentArmScore,
+    ExperimentArmType,
+    ExperimentAverageScore,
+    ExperimentDeclared,
+    ExperimentDeclaredArm,
+    ExperimentDetail,
+    ExperimentKind,
+    ExperimentOrigin,
+    ExperimentPrimaryMetric,
+    ExperimentRateScore,
+    ExperimentResult,
+    ExperimentResultMetrics,
+    ExperimentResultWindow,
+    ExperimentRevision,
+    ExperimentStatus,
+    ExperimentSummary,
+    ExperimentVerdict,
     FailureActionableSummary,
     FailureCategory,
     FailureErrorPattern,
@@ -42,6 +62,7 @@ from .types import (
     HelpArticleSummary,
     HelpArticleTocEntry,
     HelpCategory,
+    ListExperimentsResponse,
     ListStepTemplatesResponse,
     LlmMetrics,
     LlmRequestLogContent,
@@ -94,6 +115,7 @@ class Coolhand(CoolhandClient):
         self._step_template_service = StepTemplateService(self.config)
         self._workload_service = WorkloadService(self.config)
         self._savings_service = SavingsService(self.config)
+        self._experiment_service = ExperimentService(self.config)
         self._feedback_link_service = FeedbackLinkService(self.config)
         self._log_service = LogService(self.config)
         self._help_center_docs = HelpCenterDocs(self.config)
@@ -399,6 +421,64 @@ class Coolhand(CoolhandClient):
         return self._savings_service.get_realized_savings()
 
     @property
+    def experiment_service(self) -> ExperimentService:
+        """Get the experiment service instance."""
+        return self._experiment_service
+
+    def list_experiments(
+        self,
+        *,
+        status: ExperimentStatus | None = None,
+        origin: ExperimentOrigin | None = None,
+        kind: ExperimentKind | None = None,
+        workload_id: str | None = None,
+        page: int | None = None,
+        per: int | None = None,
+    ) -> ListExperimentsResponse:
+        """List your A/B tests (experiments), newest first.
+
+        Requires the **private** API key. Per-metric scores are only on
+        `get_experiment`.
+
+        See `ExperimentService.list_experiments` for the full filter and error
+        reference.
+
+        Returns:
+            A dict with `experiments` (newest first) and `pagination`, the latter read
+            from the response headers.
+
+        Raises:
+            CoolhandAPIError: On a non-2xx response, with the HTTP status on `status`
+                (`422` for an unknown filter value or a `workload_id` that is not
+                yours).
+        """
+        return self._experiment_service.list_experiments(
+            status=status,
+            origin=origin,
+            kind=kind,
+            workload_id=workload_id,
+            page=page,
+            per=per,
+        )
+
+    def get_experiment(self, experiment_id: str) -> ExperimentDetail:
+        """Get one experiment by hashid, with its last evaluation in `result`.
+
+        Requires the **private** API key. `result` is `{}` until the first evaluation
+        has run. Fields the server adds later are returned unchanged.
+
+        Args:
+            experiment_id: The experiment hashid, i.e. the `id` from
+                `list_experiments`.
+
+        Raises:
+            ValueError: If `experiment_id` is blank, `.` or `..`.
+            CoolhandAPIError: On a non-2xx response, with the HTTP status on `status`
+                (`404` for an unknown id or one belonging to another client).
+        """
+        return self._experiment_service.get_experiment(experiment_id)
+
+    @property
     def log_service(self) -> LogService:
         """Get the log read service instance."""
         return self._log_service
@@ -682,6 +762,26 @@ __all__ = [
     "create_feedback",
     "acreate_feedback",
     "CoolhandAPIError",
+    "ExperimentService",
+    "ExperimentArm",
+    "ExperimentArmRole",
+    "ExperimentArmScore",
+    "ExperimentArmType",
+    "ExperimentAverageScore",
+    "ExperimentDeclared",
+    "ExperimentDeclaredArm",
+    "ExperimentDetail",
+    "ExperimentKind",
+    "ExperimentOrigin",
+    "ExperimentPrimaryMetric",
+    "ExperimentRateScore",
+    "ExperimentResult",
+    "ExperimentResultMetrics",
+    "ExperimentResultWindow",
+    "ExperimentRevision",
+    "ExperimentStatus",
+    "ExperimentSummary",
+    "ExperimentVerdict",
     "BulkLinkFeedbackResult",
     "FeedbackLinkService",
     "OptimizationFeedbackLink",
@@ -699,6 +799,7 @@ __all__ = [
     "LlmRequestTemplateDetail",
     "LlmRequestTemplateStatus",
     "LlmRequestTemplateSummary",
+    "ListExperimentsResponse",
     "ListStepTemplatesResponse",
     "LogPagination",
     "LogService",

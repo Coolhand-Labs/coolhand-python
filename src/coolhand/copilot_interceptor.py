@@ -332,11 +332,8 @@ def _log_no_response(entry: dict[str, Any]) -> None:
     """
     if not _handler:
         return
-    req_data = entry["req_data"]
-    if "started" in entry:
-        req_data = {**req_data, "duration": time.perf_counter() - entry["started"]}
     try:
-        _handler(req_data, None, "no assistant.message event received")
+        _handler(entry["req_data"], None, "no assistant.message event received")
     except Exception as e:
         logger.warning("Copilot handler error on stale entry: %s", e)
 
@@ -515,7 +512,6 @@ def patch() -> bool:
         entry: dict[str, Any] = {
             "req_data": req_data,
             "start": start,
-            "started": started,
             "timer": None,
             "logged": False,
             # sendAndWait: the entry stays queued for the whole call and yields

@@ -2811,7 +2811,7 @@ class TestSendAndWait:
 
 
 class TestErrorPathDuration:
-    """A failed or unanswered call reports the time it ran, never 0."""
+    """A failed call reports the time it ran, never 0."""
 
     @pytest.mark.asyncio
     async def test_request_failure_reports_the_elapsed_time(self, handler):
@@ -2836,22 +2836,3 @@ class TestErrorPathDuration:
         assert res_data is None
         assert "connection reset" in err
         assert 0.15 <= req_data["duration"] < 5
-
-    def test_unanswered_entry_reports_the_time_it_waited(self, handler):
-        from coolhand import copilot_interceptor
-
-        _inject_fake_sdk()
-        copilot_interceptor.set_handler(handler)
-        copilot_interceptor.patch()
-
-        copilot_interceptor._log_no_response(
-            {
-                "req_data": {"url": "copilot://session.send"},
-                "started": time.perf_counter() - 2,
-            }
-        )
-
-        req_data, res_data, err = handler.call_args[0]
-        assert res_data is None
-        assert "no assistant.message" in err
-        assert 2 <= req_data["duration"] < 7

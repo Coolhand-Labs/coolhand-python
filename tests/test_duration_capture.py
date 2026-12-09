@@ -7,6 +7,7 @@ response. The backend stores it as ``latency_ms`` for the experiment latency sig
 
 import asyncio
 import importlib.util
+import itertools
 import time
 from types import SimpleNamespace
 
@@ -279,18 +280,29 @@ async def test_async_stream_failing_midway_reports_the_time_to_the_failure(
     assert_plausible(logged[0], minimum_ms=2 * DELAY_MS)
 
 
-@pytest.mark.parametrize("module_name", CLIENTS)
-def test_duration_ignores_the_wall_clock_stepping_backwards(
-    logged, module_name, monkeypatch
-):
-    """An NTP step mid-call must not turn the duration negative."""
-    module = __import__(module_name)
-    wall = iter(range(10_000, 0, -1000))
+@pytest.fixture
+def stepping_back_wall_clock(monkeypatch):
+    """Every ``time.time()`` read in the interceptor is an hour earlier than the last,
+    as after an NTP step; the other clocks are untouched."""
+    wall = itertools.count(100_000, -3600)
     monkeypatch.setattr(
         interceptor,
         "time",
-        SimpleNamespace(time=lambda: next(wall), perf_counter=time.perf_counter),
+        SimpleNamespace(
+            time=lambda: next(wall),
+            perf_counter=time.perf_counter,
+            monotonic=time.monotonic,
+            sleep=time.sleep,
+        ),
     )
+
+
+@pytest.mark.parametrize("module_name", CLIENTS)
+def test_duration_ignores_the_wall_clock_stepping_backwards(
+    logged, module_name, stepping_back_wall_clock
+):
+    """An NTP step mid-call must not turn the duration negative."""
+    module = __import__(module_name)
 
     def slow_ok(request):
         time.sleep(DELAY)
@@ -301,6 +313,25 @@ def test_duration_ignores_the_wall_clock_stepping_backwards(
 
     assert len(logged) == 1
     assert_plausible(logged[0])
+
+
+@pytest.mark.parametrize("module_name", CLIENTS)
+def test_stream_duration_ignores_the_wall_clock_stepping_backwards(
+    logged, module_name, stepping_back_wall_clock
+):
+    module = __import__(module_name)
+    sync_stream, async_stream = _sse(module, [b"data: a\n\n", b"data: b\n\n"])
+    transport = module.MockTransport(
+        lambda request: _stream_response(module, sync_stream, async_stream, False)
+    )
+
+    with module.Client(transport=transport) as client:
+        with client.stream("POST", LLM_URL, json={}) as response:
+            for _ in response.iter_bytes():
+                pass
+
+    assert len(logged) == 1
+    assert_plausible(logged[0], minimum_ms=2 * DELAY_MS)
 
 
 def test_error_without_a_known_duration_omits_duration_ms(reset_global_instance):

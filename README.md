@@ -154,7 +154,7 @@ The monitor captures:
 
 - **Request Data**: Method, URL, headers, request body
 - **Response Data**: Status code, headers, response body
-- **Timing**: Request timestamp, response timestamp, and `duration_ms` (elapsed time on a monotonic clock, to the end of a stream or to the failure of a call that got no response)
+- **Timing**: Request timestamp, response timestamp, and `duration_ms` (elapsed time, to the end of a stream or to the failure of a call that got no response)
 - **LLM-Specific**: Model used, token counts, streaming status
 
 Headers containing API keys, sensitive URL query parameters, and credentials embedded in request and response bodies (such as MCP server tokens and Azure OpenAI On Your Data) are automatically redacted. See [Supported Libraries](./docs/supported-libraries.md) for the exact scope.

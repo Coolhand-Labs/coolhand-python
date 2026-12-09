@@ -89,6 +89,8 @@ class LogService(ReadService):
         source_api_result: str | None = None,
         source_application: str | None = None,
         project_path: str | None = None,
+        experiment_key: str | None = None,
+        experiment_arm: str | None = None,
         unmatched_only: bool | None = None,
         days_back: int | None = None,
         since: datetime | str | None = None,
@@ -118,6 +120,11 @@ class LogService(ReadService):
             source_api_result: Result status, e.g. "success" or "failed".
             source_application: Exact match on `source_application`.
             project_path: Exact match against `metadata.project_path`.
+            experiment_key: Only logs tagged into this A/B test
+                (`metadata.coolhand_declared.experiment_key`).
+            experiment_arm: Only logs tagged into this experiment arm
+                (`metadata.coolhand_declared.arm`). Without `experiment_key` it matches
+                that arm in every experiment.
             unmatched_only: Only logs with no assigned template.
             days_back: Logs created in the last N days. Unrestricted when omitted.
                 Ignored when `since` is given; with only `until`, the window starts
@@ -168,6 +175,8 @@ class LogService(ReadService):
             "source_api_result": source_api_result,
             "source_application": source_application,
             "project_path": project_path,
+            "experiment_key": experiment_key,
+            "experiment_arm": experiment_arm,
             "unmatched_only": unmatched_only,
             **_window_filters(days_back, since, until),
             "min_cost": min_cost,

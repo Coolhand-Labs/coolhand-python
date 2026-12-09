@@ -39,8 +39,8 @@ ch.update_experiment(experiment["id"], status="concluded")
 
 | Method | Endpoint | Notes |
 |---|---|---|
-| `list_experiments(*, status, origin, kind, workload_id, page, per)` | `GET /api/v2/experiments` | `per` is at most 100. Returns `{"experiments", "pagination"}`, pagination read from the `X-*` headers. |
-| `get_experiment(experiment_id)` | `GET /api/v2/experiments/{id}` | Adds `result` (the last evaluation) and `revisions`. |
+| `list_experiments(*, status, origin, kind, workload_id, q, page, per)` | `GET /api/v2/experiments` | `q` is a case-insensitive substring of the key or name (blank is ignored). `per` is at most 100. Returns `{"experiments", "pagination"}`, pagination read from the `X-*` headers. |
+| `get_experiment(experiment_id)` | `GET /api/v2/experiments/{id}` | Adds `result` (the last evaluation), `revisions` and each arm's `live` traffic. |
 | `get_experiment_by_key(key)` | `GET /api/v2/experiments/by_key/{key}` | Each `/`-separated part of the key is URL-encoded on its own (`a#b/c` → `a%23b/c`). A key with an empty, `.` or `..` part (`a/`, `a//b`, `a/../b`) can't be put in that path, so it raises `ValueError` before sending. |
 | `register_experiment(*, key, name, evaluate_at, arms, ...)` | `POST /api/v2/experiments` | 2-10 `arms`, exactly one `champion`. Only the fields given are sent; a `datetime` (naive means UTC) is sent as ISO-8601 UTC. |
 | `update_experiment(experiment_id, *, ...)` | `PATCH /api/v2/experiments/{id}` | `name`, `hypothesis`, `primary_metric`, `evaluate_at`, or `status="concluded"`/`"cancelled"`. Only the fields given are sent; with none, it raises `ValueError` before sending. An ended test can't be reopened. |
@@ -53,6 +53,29 @@ the other services.
 
 An arm registered without a template is scored on tagged logs: send its `declared["experiment"]`
 value (on the arm in the response) as the experiment tag on its calls; see below.
+
+### Live traffic per arm
+
+On the detail view (`get_experiment`, `get_experiment_by_key` with the private key, and what
+`register_experiment` and `update_experiment` return) every arm has a `live` dict: its traffic so
+far, counted from its logs the way the next score will count them. The list does not carry it.
+
+```python
+for arm in ch.get_experiment(experiment["id"])["arms"]:
+    live = arm["live"]
+    print(arm["key"], live["calls"], live["failures"],
+          live["cost"]["mean"], live["latency_ms"]["mean"], live["latency_ms"]["coverage"])
+```
+
+`live` has `as_of` (when it was computed), `exposures` (what Squishling reported for the arm:
+`None` unless the experiment comes from Squishling, `0` for registered but none received yet),
+`first_exposure_at` and `latest_exposure_at` (both nullable), `calls`, `failures`, and `cost` and
+`latency_ms`, each `{"n", "total", "mean", "coverage"}`. `n` counts successful calls with a price or
+a latency; `total` and `mean` are `None` when there are none; `coverage` is the share (0 to 1) of
+the arm's successful calls that carry the value, `None` when there are no successful calls. A low
+`coverage` means the value is not being captured on every call. Fields the server adds later are
+returned as they are. To list the logs behind an arm, pass its `declared["experiment"]` values to
+`search_logs(experiment_key=..., experiment_arm=...)`.
 
 ## The experiment event service (ingest key)
 

@@ -66,6 +66,8 @@ Ransack predicates; `sort` is the only Ransack passthrough.
 | `source_api_result` | `str` | Result status, e.g. `"success"` or `"failed"` |
 | `source_application` | `str` | Exact match on `source_application` |
 | `project_path` | `str` | Exact match against `metadata.project_path` |
+| `experiment_key` | `str` | Only logs tagged into this A/B test (`metadata.coolhand_declared.experiment_key`) |
+| `experiment_arm` | `str` | Only logs tagged into this experiment arm (`metadata.coolhand_declared.arm`). Without `experiment_key` it matches that arm in every experiment |
 | `unmatched_only` | `bool` | Only logs with no assigned template |
 | `days_back` | `int` | Logs created in the last N days. Unrestricted when omitted. Ignored when `since` is given; with only `until`, the window starts `days_back` days before it |
 | `since` | `datetime \| str` | Lower bound on `created_at`, inclusive. Overrides `days_back` |

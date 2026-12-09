@@ -58,7 +58,34 @@ REVISION = {
     "ended_at": None,
 }
 
-DETAIL = {**EXPERIMENT, "result": {"window": {}}, "revisions": [REVISION]}
+LIVE = {
+    "as_of": "2026-12-09T14:02:31Z",
+    "exposures": 120,
+    "first_exposure_at": "2026-12-01T09:20:00Z",
+    "latest_exposure_at": "2026-12-09T13:59:12Z",
+    "calls": 118,
+    "failures": 3,
+    "cost": {"n": 112, "total": 0.4704, "mean": 0.0042, "coverage": 0.9739},
+    "latency_ms": {"n": 115, "total": 212750, "mean": 1850, "coverage": 1},
+}
+
+NO_TRAFFIC_LIVE = {
+    "as_of": "2026-12-09T14:02:31Z",
+    "exposures": None,
+    "first_exposure_at": None,
+    "latest_exposure_at": None,
+    "calls": 0,
+    "failures": 0,
+    "cost": {"n": 0, "total": None, "mean": None, "coverage": None},
+    "latency_ms": {"n": 0, "total": None, "mean": None, "coverage": None},
+}
+
+DETAIL = {
+    **EXPERIMENT,
+    "arms": [{**ARM, "live": LIVE}],
+    "result": {"window": {}},
+    "revisions": [REVISION],
+}
 
 STATUS = {
     "key": EXPERIMENT["key"],
@@ -126,6 +153,24 @@ class TestListExperiments:
         assert result["experiments"] == [EXPERIMENT]
         assert result["pagination"]["total_count"] == 30
 
+    def test_sends_q_alone_and_with_other_filters(self):
+        service = build_service([], PAGINATION_HEADERS)
+        service.list_experiments(q="haiku")
+        assert query_of(service._opener.request) == {"q": ["haiku"]}
+
+        service.list_experiments(q="a b&c#d", status="running", page=2)
+        assert query_of(service._opener.request) == {
+            "q": ["a b&c#d"],
+            "status": ["running"],
+            "page": ["2"],
+        }
+
+    def test_listed_arms_do_not_carry_live(self):
+        service = build_service([EXPERIMENT], PAGINATION_HEADERS)
+        arms = service.list_experiments()["experiments"][0]["arms"]
+        assert arms == [ARM]
+        assert "live" not in arms[0]
+
     def test_omits_unset_filters(self):
         service = build_service([], PAGINATION_HEADERS)
         service.list_experiments()
@@ -151,6 +196,40 @@ class TestGetExperiment:
         assert service.get_experiment("exp1") == DETAIL
         assert service._opener.request.full_url == f"{BASE_URL}/api/v2/experiments/exp1"
 
+    def test_returns_each_arms_live_traffic(self):
+        arms = build_service(DETAIL).get_experiment("exp1")["arms"]
+        live = arms[0]["live"]
+        assert live == LIVE
+        assert live["cost"] == {
+            "n": 112,
+            "total": 0.4704,
+            "mean": 0.0042,
+            "coverage": 0.9739,
+        }
+        assert live["latency_ms"]["mean"] == 1850
+
+    def test_keeps_the_nullable_live_fields_as_none(self):
+        detail = {**DETAIL, "arms": [{**ARM, "live": NO_TRAFFIC_LIVE}]}
+        live = build_service(detail).get_experiment("exp1")["arms"][0]["live"]
+        assert live == NO_TRAFFIC_LIVE
+        assert live["exposures"] is None
+        assert live["first_exposure_at"] is None
+        assert live["cost"]["coverage"] is None
+        assert live["latency_ms"]["total"] is None
+
+    def test_zero_exposures_is_not_none(self):
+        detail = {**DETAIL, "arms": [{**ARM, "live": {**LIVE, "exposures": 0}}]}
+        live = build_service(detail).get_experiment("exp1")["arms"][0]["live"]
+        assert live["exposures"] == 0
+
+    def test_keeps_fields_the_definition_does_not_declare_on_live(self):
+        live = {**LIVE, "p95_ms": 4100, "cost": {**LIVE["cost"], "currency": "USD"}}
+        detail = {**DETAIL, "arms": [{**ARM, "live": live}]}
+        got = build_service(detail).get_experiment("exp1")["arms"][0]["live"]
+        assert got == live
+        assert got["p95_ms"] == 4100
+        assert got["cost"]["currency"] == "USD"
+
     @pytest.mark.parametrize("bad", ["", "  ", ".", "..", None])
     def test_rejects_unusable_ids_before_sending(self, bad):
         service = build_service(DETAIL)
@@ -173,6 +252,11 @@ class TestGetExperimentByKey:
         assert service._opener.request.full_url == (
             f"{BASE_URL}/api/v2/experiments/by_key/TicketTriage%23call/x%3F"
         )
+
+    def test_returns_each_arms_live_traffic(self):
+        service = build_service(DETAIL)
+        detail = service.get_experiment_by_key("TicketTriage#call/x")
+        assert detail["arms"][0]["live"] == LIVE
 
     @pytest.mark.parametrize("bad", ["a/", "a//b", "a/../b", "./a", "", "/a"])
     def test_refuses_unaddressable_keys_before_sending(self, bad):
@@ -215,6 +299,7 @@ class TestRegisterExperiment:
             }
         }
         assert result == DETAIL
+        assert result["arms"][0]["live"] == LIVE
 
     def test_invalid_body_is_a_422_with_its_errors(self):
         url = f"{BASE_URL}/api/v2/experiments"
@@ -251,6 +336,7 @@ class TestUpdateExperiment:
         assert request.full_url == f"{BASE_URL}/api/v2/experiments/exp1"
         assert json.loads(request.data) == {"experiment": {"status": "concluded"}}
         assert result["status"] == "concluded"
+        assert result["arms"][0]["live"] == LIVE
 
     def test_serializes_evaluate_at(self):
         service = build_service(DETAIL)
@@ -550,6 +636,12 @@ class TestCoolhandDelegation:
             response=FakeResponse([EXPERIMENT], PAGINATION_HEADERS)
         )
         assert instance.list_experiments(per=1)["experiments"] == [EXPERIMENT]
+
+        instance.experiment_service._opener = FakeOpener(
+            response=FakeResponse([EXPERIMENT], PAGINATION_HEADERS)
+        )
+        instance.list_experiments(q="haiku")
+        assert query_of(instance.experiment_service._opener.request) == {"q": ["haiku"]}
 
         instance.experiment_service._opener = FakeOpener(response=FakeResponse(STATUS))
         assert instance.experiment_status("k") == STATUS

@@ -15,6 +15,9 @@ class RequestData(TypedDict, total=False):
     timestamp: float
     # Snapshot of the active `with_context` declaration, taken when the call was made.
     declared: dict[str, Any]
+    # Seconds the call ran before it failed. Set only on the error path, where there
+    # is no ResponseData to carry ``duration``.
+    duration: float
 
 
 class ResponseData(TypedDict, total=False):

@@ -806,6 +806,7 @@ class _StreamCapture:
     """
 
     def __init__(self, response: Any, req_data: RequestData, start: float) -> None:
+        """``start`` is the ``time.perf_counter()`` reading taken before the call."""
         self._response = response
         self._req_data = req_data
         self._start = start
@@ -840,7 +841,7 @@ class _StreamCapture:
                 "headers": dict(self._response.headers),
                 "body": self._chunks.joined(),
                 "timestamp": time.time(),
-                "duration": time.time() - self._start,
+                "duration": time.perf_counter() - self._start,
                 "is_streaming": True,
                 "body_truncated": self._chunks.truncated,
             }
@@ -981,6 +982,7 @@ def _make_patched_send(get_original: Callable[[], Callable]) -> Callable:
 
         token = _intercepting.set(True)
         start = time.time()
+        started = time.perf_counter()
         req_data: RequestData | None = None
         response_received = False
 
@@ -996,10 +998,10 @@ def _make_patched_send(get_original: Callable[[], Callable]) -> Callable:
             _record_interception()
             response = get_original()(self, request, **kwargs)
             response_received = True
-            duration = time.time() - start
+            duration = time.perf_counter() - started
 
             if _is_streaming_content_type(response.headers.get("content-type", "")):
-                capture = _StreamCapture(response, req_data, start)
+                capture = _StreamCapture(response, req_data, started)
                 capture.start("iter_", capture.wrap_sync)
                 return response
 
@@ -1022,6 +1024,7 @@ def _make_patched_send(get_original: Callable[[], Callable]) -> Callable:
                 logger.debug("Response capture error", exc_info=True)
                 return response
             if req_data is not None:
+                req_data["duration"] = time.perf_counter() - started
                 try:
                     _handler(req_data, None, str(e))
                 except Exception:
@@ -1048,6 +1051,7 @@ def _make_patched_async_send(get_original: Callable[[], Callable]) -> Callable:
 
         token = _intercepting.set(True)
         start = time.time()
+        started = time.perf_counter()
         req_data: RequestData | None = None
         response_received = False
 
@@ -1063,7 +1067,7 @@ def _make_patched_async_send(get_original: Callable[[], Callable]) -> Callable:
             _record_interception()
             response = await get_original()(self, request, **kwargs)
             response_received = True
-            duration = time.time() - start
+            duration = time.perf_counter() - started
 
             # Check for streaming response
             content_type = response.headers.get("content-type", "")
@@ -1071,7 +1075,7 @@ def _make_patched_async_send(get_original: Callable[[], Callable]) -> Callable:
 
             if is_streaming:
                 # Wrap streaming methods to capture content
-                capture = _StreamCapture(response, req_data, start)
+                capture = _StreamCapture(response, req_data, started)
                 capture.start("aiter_", capture.wrap_async)
             else:
                 # Non-streaming: send immediately
@@ -1095,6 +1099,7 @@ def _make_patched_async_send(get_original: Callable[[], Callable]) -> Callable:
                 logger.debug("Response capture error", exc_info=True)
                 return response
             if req_data is not None:
+                req_data["duration"] = time.perf_counter() - started
                 try:
                     _handler(req_data, None, str(e))
                 except Exception:
@@ -1185,6 +1190,7 @@ def _patch_locked() -> bool:
 
             token = _intercepting.set(True)
             start = time.time()
+            started = time.perf_counter()
             req_data: RequestData | None = None
             response_received = False
 
@@ -1199,7 +1205,7 @@ def _patch_locked() -> bool:
                 _record_interception()
                 response = send_original()(self, request, **kwargs)
                 response_received = True
-                duration = time.time() - start
+                duration = time.perf_counter() - started
 
                 res_body: Any = None
                 is_streaming = False
@@ -1240,6 +1246,7 @@ def _patch_locked() -> bool:
                     logger.debug("Response capture error", exc_info=True)
                     return response
                 if req_data is not None:
+                    req_data["duration"] = time.perf_counter() - started
                     try:
                         _handler(req_data, None, str(e))
                     except Exception:

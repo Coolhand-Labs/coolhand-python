@@ -646,3 +646,163 @@ class ListStepTemplatesResponse(TypedDict):
 
     step_templates: list[StepTemplate]
     pagination: Pagination
+
+
+# The enums the definition lists for experiments. The three filters of
+# `GET /api/v2/experiments` accept only these (anything else is a 422); on a response
+# they are type hints only, since the body is returned unparsed and the server adds
+# kinds, metrics and verdicts over time.
+ExperimentStatus = Literal["running", "concluded", "cancelled"]
+ExperimentOrigin = Literal["detected", "bakeoff", "api", "admin", "squishling"]
+ExperimentKind = Literal[
+    "model", "temperature", "provider", "mixed", "prompt", "bakeoff", "custom"
+]
+ExperimentPrimaryMetric = Literal[
+    "correctness_pass_rate",
+    "feedback",
+    "failures",
+    "correctness_score",
+    "cost",
+    "latency",
+]
+ExperimentVerdict = Literal["winner", "equivalent", "inconclusive"]
+ExperimentArmRole = Literal["champion", "challenger"]
+ExperimentArmType = Literal[
+    "template", "metadata_tag", "bakeoff_champion", "bakeoff_challenger"
+]
+
+
+class ExperimentDeclaredArm(TypedDict):
+    """The experiment tag an arm scored on tagged logs is declared with."""
+
+    key: str
+    arm: str
+
+
+class ExperimentDeclared(TypedDict):
+    """Sent as `declared` on each of the arm's logs to `POST /api/v2/llm_request_logs`.
+
+    This SDK cannot declare an experiment arm yet.
+    """
+
+    experiment: ExperimentDeclaredArm
+
+
+class ExperimentArm(TypedDict):
+    """One arm of an experiment."""
+
+    key: str  # Unique within the experiment
+    name: str
+    role: ExperimentArmRole
+    arm_type: ExperimentArmType
+    template_id: str | None  # Hashid of the template whose traffic is this arm
+    declared: ExperimentDeclared | None  # Only for an arm scored on tagged logs
+
+
+class ExperimentSummary(TypedDict):
+    """An experiment as listed by `GET /api/v2/experiments`; timestamps are ISO-8601.
+
+    The parsed body is returned as is, so keys the server adds later are in the dict
+    even though they are not declared here.
+    """
+
+    id: str  # Hashid
+    key: str  # Unique within the client
+    name: str
+    hypothesis: str | None
+    kind: ExperimentKind
+    origin: ExperimentOrigin
+    status: ExperimentStatus
+    primary_metric: ExperimentPrimaryMetric
+    workload_id: str | None  # Workload hashid
+    started_at: str
+    evaluate_at: str
+    ended_at: str | None
+    evaluated_at: str | None
+    verdict: ExperimentVerdict | None
+    recommended_arm_key: str | None
+    arms: list[ExperimentArm]
+
+
+class ExperimentRevision(TypedDict):
+    """One challenger of a Squishling experiment, per fingerprint."""
+
+    fingerprint: str
+    status: ExperimentStatus
+    traffic_percent: float | None  # The challenger's latest share of traffic
+    registered_at: str | None  # The first registration's `sent_at`
+    ended_at: str | None
+
+
+class ExperimentArmScore(TypedDict):
+    """One arm's score on one metric."""
+
+    n: int  # Requests (or votes, or evals) the arm was scored on
+    value: float | None  # The arm's rate or mean; None when `n` is 0
+    delta: float | None  # `value` minus the champion's; None for the champion
+    z: float | None  # z-score against the champion; None for the champion or untested
+    # The highest confidence level `z` reaches: 0.9, 0.95, 0.99, or None. A float
+    # because `Literal` cannot hold floats.
+    confidence: float | None
+    # Probability this arm is best; None until every arm has data.
+    p_winner: float | None
+    # Why the difference wasn't tested: "needs_participants", "needs_conversions" or
+    # "no_variance".
+    note: str | None
+
+
+class ExperimentRateScore(ExperimentArmScore):
+    """A score on a rate metric (`correctness_pass_rate`, `feedback`, `failures`)."""
+
+    conversions: int  # How many of `n` counted
+
+
+class ExperimentAverageScore(ExperimentArmScore):
+    """A score on an average metric (`correctness_score`, `cost`, `latency`)."""
+
+    mean: float | None
+    stddev: float | None  # Sample standard deviation
+
+
+class ExperimentResultMetrics(TypedDict):
+    """Every metric of an evaluation, each a map of arm key to that arm's score.
+
+    Metrics the server adds later are present at runtime but untyped.
+    """
+
+    correctness_pass_rate: dict[str, ExperimentRateScore]  # Higher is better
+    feedback: dict[str, ExperimentRateScore]  # Share of positive feedback
+    failures: dict[str, ExperimentRateScore]  # Lower is better
+    correctness_score: dict[str, ExperimentAverageScore]  # Higher is better
+    cost: dict[str, ExperimentAverageScore]  # Per request, lower is better
+    latency: dict[str, ExperimentAverageScore]  # Milliseconds, lower is better
+
+
+# Functional syntax because `from` is a keyword.
+ExperimentResultWindow = TypedDict("ExperimentResultWindow", {"from": str, "to": str})
+
+
+class ExperimentResult(TypedDict, total=False):
+    """An experiment's last evaluation.
+
+    `{}` until the first evaluation has run; after it, both `window` (the traffic it
+    scored) and `metrics` are present.
+    """
+
+    window: ExperimentResultWindow
+    metrics: ExperimentResultMetrics
+
+
+class ExperimentDetail(ExperimentSummary):
+    """One experiment from `GET /api/v2/experiments/{id}`: the summary plus its last
+    evaluation and its Squishling revisions."""
+
+    result: ExperimentResult
+    revisions: list[ExperimentRevision]  # Oldest first; empty unless from Squishling
+
+
+class ListExperimentsResponse(TypedDict):
+    """Result of `ExperimentService.list_experiments`."""
+
+    experiments: list[ExperimentSummary]
+    pagination: Pagination

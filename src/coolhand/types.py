@@ -305,6 +305,90 @@ class RealizedSavings(TypedDict):
     workloads: list[WorkloadSavings]
 
 
+# How one apprentice call turned out, judged from what people did with the champion's
+# (the Ruby implementation's) answer. A type alias rather than a runtime check, so a new
+# server-side category does not break callers.
+ApprenticeComparisonCategory = Literal[
+    "both_right",
+    "apprentice_right",
+    "champion_right",
+    "both_wrong",
+    "weak_negative",
+    "unresolved_disagreement",
+    "agreement_unlabelled",
+]
+
+# `insufficient_data` until `decisive` reaches `min_decisive`.
+ApprenticeComparisonVerdict = Literal[
+    "insufficient_data", "no_difference", "apprentice_better", "champion_better"
+]
+
+
+# The comparison window, both bounds ISO-8601 UTC. Functional form because `from` is a
+# reserved word.
+ApprenticeComparisonWindow = TypedDict(
+    "ApprenticeComparisonWindow", {"from": str, "to": str}
+)
+
+
+class ApprenticeComparisonResult(TypedDict):
+    """The server's paired exact sign test over calls where the two answers differed and
+    a person's action showed which was right. The SDK never recomputes it."""
+
+    apprentice_right: int
+    champion_right: int
+    # Wording-based evidence that the apprentice was right; reported, not tested.
+    legacy_apprentice_right: int
+    decisive: int  # apprentice_right + champion_right
+    min_decisive: int
+    p_value: float
+    verdict: ApprenticeComparisonVerdict
+
+
+class ApprenticeComparisonSummary(TypedDict):
+    """The `summary` object; covers every call in the window, not one page."""
+
+    answer_key: str | None  # The answer field compared; None when no call carried one
+    window: ApprenticeComparisonWindow
+    calls: int
+    calls_without_answer_key: int  # Calls whose answer lacks `answer_key`
+    agreement_rate: float | None
+    disagreements: int
+    label_coverage: float | None  # The share of disagreements a person's action settled
+    # The server's call cap was hit, so `summary` covers only the newest calls.
+    truncated: bool
+    counts: dict[str, int]  # Calls per `ApprenticeComparisonCategory`
+    comparison: ApprenticeComparisonResult
+    # The definition leaves both breakdowns open-ended (`additionalProperties: true`).
+    by_champion_answer: dict[str, Any]
+    by_apprentice_confidence: dict[str, Any]
+
+
+class ApprenticeComparisonExample(TypedDict):
+    """One apprentice call. Every key is always present."""
+
+    log_id: str  # Request log hashid
+    call_id: str
+    created_at: str  # ISO-8601 UTC
+    category: ApprenticeComparisonCategory
+    agree: bool
+    apprentice_answer: str | None
+    champion_answer: str | None
+    apprentice_confidence: float | None
+    human_answer: str | None  # The answer a person chose, when their action showed one
+    evidence: Literal["structured", "legacy"] | None
+    human_feedback_id: str | None  # Feedback hashid
+
+
+class ApprenticeComparisonResponse(TypedDict):
+    """Result of `ApprenticeComparisonService.get_apprentice_comparison`."""
+
+    summary: ApprenticeComparisonSummary
+    examples: list[ApprenticeComparisonExample]  # One page; `summary` is not paged
+    # Counts `examples`, read from the response headers.
+    pagination: Pagination
+
+
 # `article_kind` on the help center endpoints; a type alias rather than a runtime check,
 # so a new server-side kind does not break callers.
 HelpArticleKind = Literal[

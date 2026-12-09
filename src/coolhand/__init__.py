@@ -12,6 +12,7 @@ import logging
 from datetime import datetime
 
 from . import copilot_interceptor, httpx_interceptor
+from .apprentice_comparison_service import ApprenticeComparisonService
 from .client import CoolhandClient, get_instance, initialize, set_instance
 from .declared_context import with_context
 from .feedback_link_service import FeedbackLinkService
@@ -28,6 +29,13 @@ from .savings_service import SavingsService
 from .step_template_service import StepTemplateService
 from .template_service import CoolhandAPIError, TemplateService, get_template_service
 from .types import (
+    ApprenticeComparisonCategory,
+    ApprenticeComparisonExample,
+    ApprenticeComparisonResponse,
+    ApprenticeComparisonResult,
+    ApprenticeComparisonSummary,
+    ApprenticeComparisonVerdict,
+    ApprenticeComparisonWindow,
     BulkLinkFeedbackResult,
     Config,
     FailureActionableSummary,
@@ -94,6 +102,7 @@ class Coolhand(CoolhandClient):
         self._step_template_service = StepTemplateService(self.config)
         self._workload_service = WorkloadService(self.config)
         self._savings_service = SavingsService(self.config)
+        self._apprentice_comparison_service = ApprenticeComparisonService(self.config)
         self._feedback_link_service = FeedbackLinkService(self.config)
         self._log_service = LogService(self.config)
         self._help_center_docs = HelpCenterDocs(self.config)
@@ -399,6 +408,51 @@ class Coolhand(CoolhandClient):
         return self._savings_service.get_realized_savings()
 
     @property
+    def apprentice_comparison_service(self) -> ApprenticeComparisonService:
+        """Get the apprentice comparison service instance."""
+        return self._apprentice_comparison_service
+
+    def get_apprentice_comparison(
+        self,
+        *,
+        workload_id: str | None = None,
+        since: datetime | str | None = None,
+        until: datetime | str | None = None,
+        category: ApprenticeComparisonCategory | None = None,
+        answer_key: str | None = None,
+        page: int | None = None,
+        per: int | None = None,
+    ) -> ApprenticeComparisonResponse:
+        """Compare a Squishling apprentice with the Ruby implementation it shadows.
+
+        Requires the **private** API key. Calls are judged by what people did with the
+        Ruby (champion) answers; `summary.comparison.verdict` is the server's sign test.
+        `per` is the page size of `examples` (the wire name is `per`, not `per_page`).
+
+        See `ApprenticeComparisonService.get_apprentice_comparison` for the full filter
+        and error reference.
+
+        Returns:
+            A dict with `summary`, `examples` and `pagination`, the latter read from the
+            response headers and counting `examples`.
+
+        Raises:
+            ValueError: If `since`/`until` is neither a `datetime` nor a string.
+            CoolhandAPIError: On a non-2xx response, with the HTTP status on `status`
+                (`422` for an unknown `category` or `workload_id` or a bad window; `504`
+                is retryable with a shorter window or a `workload_id`).
+        """
+        return self._apprentice_comparison_service.get_apprentice_comparison(
+            workload_id=workload_id,
+            since=since,
+            until=until,
+            category=category,
+            answer_key=answer_key,
+            page=page,
+            per=per,
+        )
+
+    @property
     def log_service(self) -> LogService:
         """Get the log read service instance."""
         return self._log_service
@@ -682,6 +736,14 @@ __all__ = [
     "create_feedback",
     "acreate_feedback",
     "CoolhandAPIError",
+    "ApprenticeComparisonCategory",
+    "ApprenticeComparisonExample",
+    "ApprenticeComparisonResponse",
+    "ApprenticeComparisonResult",
+    "ApprenticeComparisonService",
+    "ApprenticeComparisonSummary",
+    "ApprenticeComparisonVerdict",
+    "ApprenticeComparisonWindow",
     "BulkLinkFeedbackResult",
     "FeedbackLinkService",
     "OptimizationFeedbackLink",

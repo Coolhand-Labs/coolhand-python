@@ -802,7 +802,8 @@ class CoolhandClient:
         res_timestamp = (
             response.get("timestamp", time.time()) if response else time.time()
         )
-        duration_seconds = response.get("duration", 0.0) if response else 0.0
+        # Failed calls have no response; their elapsed time rides on the request.
+        duration_seconds = (response if response else request).get("duration")
 
         max_body_bytes = self.config.get("max_body_bytes")
         request_body, request_size = cap_body_sized(
@@ -829,10 +830,14 @@ class CoolhandClient:
             ),
             "response_body": response_body,
             "status_code": response.get("status_code", 0) if response else 0,
-            "duration_ms": round(duration_seconds * 1000, 2),
             "completed_at": _to_iso8601(res_timestamp),
             "is_streaming": response.get("is_streaming", False) if response else False,
         }
+
+        # Omitted when unknown: the backend reads a missing value as null latency, but
+        # would store a 0.0 as a real (instant) call.
+        if duration_seconds is not None:
+            interaction["duration_ms"] = round(duration_seconds * 1000, 2)
 
         # Why a call failed (a transport error, a timeout). Scrubbed first: a
         # ``requests`` error message embeds the full URL, query string included.

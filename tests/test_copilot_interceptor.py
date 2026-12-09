@@ -2808,3 +2808,50 @@ class TestSendAndWait:
         )
         assert "s1" not in copilot_interceptor._pre_pending
         handler.assert_not_called()
+
+
+class TestErrorPathDuration:
+    """A failed or unanswered call reports the time it ran, never 0."""
+
+    @pytest.mark.asyncio
+    async def test_request_failure_reports_the_elapsed_time(self, handler):
+        from coolhand import copilot_interceptor
+
+        class FailingClient:
+            async def request(self, method, params=None, timeout=None, **kwargs):
+                await asyncio.sleep(0.15)
+                raise ConnectionError("connection reset")
+
+            def _handle_message(self, message):
+                pass
+
+        cls = _inject_fake_sdk(FailingClient)
+        copilot_interceptor.set_handler(handler)
+        copilot_interceptor.patch()
+
+        with pytest.raises(ConnectionError):
+            await cls().request("session.send", {"sessionId": "s1", "prompt": "hi"})
+
+        req_data, res_data, err = handler.call_args[0]
+        assert res_data is None
+        assert "connection reset" in err
+        assert 0.15 <= req_data["duration"] < 5
+
+    def test_unanswered_entry_reports_the_time_it_waited(self, handler):
+        from coolhand import copilot_interceptor
+
+        _inject_fake_sdk()
+        copilot_interceptor.set_handler(handler)
+        copilot_interceptor.patch()
+
+        copilot_interceptor._log_no_response(
+            {
+                "req_data": {"url": "copilot://session.send"},
+                "started": time.perf_counter() - 2,
+            }
+        )
+
+        req_data, res_data, err = handler.call_args[0]
+        assert res_data is None
+        assert "no assistant.message" in err
+        assert 2 <= req_data["duration"] < 7

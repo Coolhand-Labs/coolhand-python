@@ -108,8 +108,8 @@ class ExperimentService(ReadService):
             (each metric a dict of arm key to score).
 
         Raises:
-            ValueError: If `experiment_id` is blank, `.` or `..`, before any request
-                is made.
+            ValueError: If `experiment_id` is not a non-empty string, or is `.` or
+                `..`, before any request is made.
             CoolhandAPIError: On a non-2xx response, with `status` set — `401` for a
                 missing/invalid/public key, `404` for an unknown id or another
                 client's experiment. Also raised, with `status` left `None`, on a

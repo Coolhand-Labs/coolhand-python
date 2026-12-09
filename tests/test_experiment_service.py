@@ -59,16 +59,16 @@ SUMMARY = {
     ],
 }
 
-RATE_FIELDS = ["n", "value", "delta", "z", "confidence", "p_winner", "note"]
+BASE_SCORE_FIELDS = ["n", "value", "delta", "z", "confidence", "p_winner", "note"]
 
 
 def rate(n, conversions, value, **rest):
-    score = dict.fromkeys(RATE_FIELDS)
+    score = dict.fromkeys(BASE_SCORE_FIELDS)
     return {**score, "n": n, "conversions": conversions, "value": value, **rest}
 
 
 def average(n, mean, stddev, **rest):
-    score = dict.fromkeys(RATE_FIELDS)
+    score = dict.fromkeys(BASE_SCORE_FIELDS)
     return {**score, "n": n, "mean": mean, "stddev": stddev, "value": mean, **rest}
 
 
@@ -245,10 +245,10 @@ class TestGetExperiment:
         ]
         for name in ("correctness_pass_rate", "feedback", "failures"):
             for score in metrics[name].values():
-                assert sorted(score) == sorted([*RATE_FIELDS, "conversions"])
+                assert sorted(score) == sorted([*BASE_SCORE_FIELDS, "conversions"])
         for name in ("correctness_score", "cost", "latency"):
             for score in metrics[name].values():
-                assert sorted(score) == sorted([*RATE_FIELDS, "mean", "stddev"])
+                assert sorted(score) == sorted([*BASE_SCORE_FIELDS, "mean", "stddev"])
         assert metrics["correctness_pass_rate"]["champion"]["conversions"] == 352
         assert metrics["cost"]["challenger"]["mean"] == 0.0009
         assert metrics["cost"]["challenger"]["confidence"] == 0.99

@@ -85,9 +85,15 @@ class TestGetExperimentLive:
     def test_returns_the_server_body_unchanged(self):
         summary = first_experiment()
 
+        path = f"/api/v2/experiments/{summary['id']}"
         experiment = live_service().get_experiment(summary["id"])
+        raw = raw_get(path)
+        # A nightly evaluation between the two reads changes the body; retry once.
+        if raw["evaluated_at"] != experiment["evaluated_at"]:
+            experiment = live_service().get_experiment(summary["id"])
+            raw = raw_get(path)
 
-        assert experiment == raw_get(f"/api/v2/experiments/{summary['id']}")
+        assert experiment == raw
         assert experiment["id"] == summary["id"]
         assert experiment["key"] == summary["key"]
         assert experiment["arms"] == summary["arms"]

@@ -680,7 +680,10 @@ class ExperimentDeclaredArm(TypedDict):
 
 
 class ExperimentDeclared(TypedDict):
-    """Send as `declared` on each of the arm's logs (`with_context`)."""
+    """Sent as `declared` on each of the arm's logs to `POST /api/v2/llm_request_logs`.
+
+    This SDK cannot declare an experiment arm yet.
+    """
 
     experiment: ExperimentDeclaredArm
 
@@ -699,8 +702,8 @@ class ExperimentArm(TypedDict):
 class ExperimentSummary(TypedDict):
     """An experiment as listed by `GET /api/v2/experiments`; timestamps are ISO-8601.
 
-    The parsed body is returned as is, so keys the server adds later (such as the
-    advisor's assessment) are in the dict even though they are not declared here.
+    The parsed body is returned as is, so keys the server adds later are in the dict
+    even though they are not declared here.
     """
 
     id: str  # Hashid
@@ -741,9 +744,8 @@ class ExperimentArmScore(TypedDict):
     # The highest confidence level `z` reaches: 0.9, 0.95, 0.99, or None. A float
     # because `Literal` cannot hold floats.
     confidence: float | None
-    p_winner: (
-        float | None
-    )  # Probability this arm is best; None until every arm has data
+    # Probability this arm is best; None until every arm has data.
+    p_winner: float | None
     # Why the difference wasn't tested: "needs_participants", "needs_conversions" or
     # "no_variance".
     note: str | None
@@ -763,7 +765,10 @@ class ExperimentAverageScore(ExperimentArmScore):
 
 
 class ExperimentResultMetrics(TypedDict):
-    """Every metric of an evaluation, each a map of arm key to that arm's score."""
+    """Every metric of an evaluation, each a map of arm key to that arm's score.
+
+    Metrics the server adds later are present at runtime but untyped.
+    """
 
     correctness_pass_rate: dict[str, ExperimentRateScore]  # Higher is better
     feedback: dict[str, ExperimentRateScore]  # Share of positive feedback

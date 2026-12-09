@@ -472,7 +472,7 @@ class Coolhand(CoolhandClient):
                 `list_experiments`.
 
         Raises:
-            ValueError: If `experiment_id` is blank, `.` or `..`.
+            ValueError: If `experiment_id` is not a non-empty string, or is `.` or `..`.
             CoolhandAPIError: On a non-2xx response, with the HTTP status on `status`
                 (`404` for an unknown id or one belonging to another client).
         """

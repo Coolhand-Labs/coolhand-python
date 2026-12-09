@@ -58,7 +58,8 @@ Each experiment has `id` (hashid), `key`, `name`, `hypothesis`, `kind`, `origin`
 `evaluated_at`, `verdict` (`"winner"`, `"equivalent"`, `"inconclusive"` or `None`),
 `recommended_arm_key` and `arms`. Each arm has `key`, `name`, `role` (`"champion"` or
 `"challenger"`), `arm_type`, `template_id` and `declared` (for an arm scored on tagged
-logs, the experiment tag to declare on each of its calls).
+logs, the value sent as `declared` on each of its logs to `POST /api/v2/llm_request_logs`;
+this SDK cannot declare an experiment arm yet).
 
 ## `get_experiment(experiment_id)`
 
@@ -69,7 +70,7 @@ experiment = ch.get_experiment("yepkmpms9kgv")
 `experiment_id` is the hashid `id` from the list. The response is the list fields plus
 `result` (the last evaluation) and `revisions` (a Squishling experiment's challengers,
 one per fingerprint, oldest first; empty for other experiments). It raises `ValueError`
-before any request if the id is blank, `.` or `..`.
+before any request if the id is not a non-empty string, or is `.` or `..`.
 
 ### Reading an evaluation
 
@@ -78,8 +79,13 @@ before any request if the id is blank, `.` or `..`.
 that arm's score:
 
 ```python
+from typing import cast
+
+from coolhand import ExperimentArmScore
+
 result = ch.get_experiment(experiment_id)["result"]
-for metric, arms in result.get("metrics", {}).items():
+metrics = cast(dict[str, dict[str, ExperimentArmScore]], result.get("metrics", {}))
+for metric, arms in metrics.items():
     for arm, score in arms.items():
         print(metric, arm, score["value"], score["delta"], score["confidence"],
               score["p_winner"], score["note"])
@@ -107,4 +113,5 @@ Both methods raise `CoolhandAPIError` on any non-2xx response, with the HTTP sta
 | `404` | `get_experiment` only: an unknown id, or another client's experiment |
 | `422` | `list_experiments` only: a `status`, `origin` or `kind` outside its values, or a `workload_id` that isn't yours |
 
-`.status` is `None` on a transport failure or a non-JSON body.
+`.status` is `None` on a transport failure or a body that is not the JSON array/object
+the endpoint returns.

@@ -72,6 +72,11 @@ ch.flush()  # hands pending events to the background worker; shutdown() waits fo
   ever raises**. The event's `type` must match the method, and the event must be JSON-serializable
   (`datetime` values are sent as ISO-8601 UTC), or it is dropped with a warning. A later change to
   your dict is not sent.
+- An event over the server's 128KB per-event limit is dropped with a warning naming it, rather than
+  uploaded only to be rejected; the rest are unaffected. The size is counted as the server counts
+  it, after it strips control characters (other than tab, newline and carriage return) and the
+  `null`s in lists, with non-ASCII characters as UTF-8 rather than `\uXXXX` escapes, so an event the
+  server would accept is never dropped.
 - Events go out on the same background worker as captured logs, one batch at a time and taking
   turns with the logs waiting, so a slow experiment endpoint can't hold captured logs back. Events
   queued while a batch is in flight go out together: up to 500 per request, at most 50 of them

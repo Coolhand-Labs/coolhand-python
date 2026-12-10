@@ -10,6 +10,7 @@ queueing and draining live on `CoolhandClient`, and the batching and sending her
 import http.client
 import json
 import logging
+import re
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -40,6 +41,11 @@ MAX_REGISTRATIONS_AND_ENDINGS_PER_BATCH = 50
 MAX_QUEUED_EVENTS = 10_000
 # The server refuses an ingest-key body over 10MB with a 413; stay a little under it.
 MAX_BATCH_BYTES = 10 * 1024 * 1024 - 1024
+# The server rejects one event over 128KB, measured by `_server_event_bytes`.
+MAX_EVENT_BYTES = 128 * 1024
+# What the server strips from every string before measuring: control characters
+# other than tab, newline and carriage return.
+_SERVER_STRIPPED = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _BATCH_ENVELOPE_BYTES = len('{"events":[]}')
 _RETRY_DELAY_SECONDS = 1.0
 
@@ -74,11 +80,46 @@ def _json_default(value: Any) -> str:
     raise TypeError(f"{type(value).__name__} is not JSON serializable")
 
 
-def serialize_event(expected: ExperimentEventType, event: Any) -> QueuedEvent | None:
+def _as_the_server_parses(value: Any) -> Any:
+    """`value` as the server measures it: Rails drops `null`s from arrays when it
+    parses the request, and the server strips `_SERVER_STRIPPED` from every string."""
+    if isinstance(value, str):
+        return _SERVER_STRIPPED.sub("", value)
+    if isinstance(value, dict):
+        return {
+            _as_the_server_parses(k): _as_the_server_parses(v) for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_as_the_server_parses(v) for v in value if v is not None]
+    return value
+
+
+def _server_event_bytes(encoded: str) -> int:
+    """At most the size the server measures `encoded` at, so no event it would
+    accept is dropped.
+
+    The server re-serializes the event with non-ASCII characters raw, where
+    `encoded` escapes them. Rails escapes `<`, `>` and `&` and writes floats at least
+    as long as Python does, which only makes its copy longer; a lone surrogate, which
+    has no UTF-8 form, is counted as nothing.
+    """
+    try:
+        event = _as_the_server_parses(json.loads(encoded))
+    except RecursionError:
+        return 0
+    measured = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
+    return len(measured.encode("utf-8", errors="ignore"))
+
+
+def serialize_event(
+    expected: ExperimentEventType, event: Any, *, api_key: str = ""
+) -> QueuedEvent | None:
     """Serialize `event` for the queue, or warn and return `None` if it can't be sent.
 
     Serialized now, so a later change to the caller's object isn't sent and one
-    unserializable event can't sink the batch it would have joined.
+    unserializable event can't sink the batch it would have joined. One over the
+    server's per-event limit is dropped here too, rather than uploaded to be
+    rejected; its warning masks `api_key`, as a rejection warning does.
     """
     actual = event.get("type") if isinstance(event, dict) else None
     if actual != expected:
@@ -87,19 +128,30 @@ def serialize_event(expected: ExperimentEventType, event: Any) -> QueuedEvent | 
         )
         return None
     try:
-        encoded = json.dumps(event, default=_json_default, allow_nan=False)
+        encoded = json.dumps(
+            event, default=_json_default, allow_nan=False, separators=(",", ":")
+        )
     except (TypeError, ValueError, RecursionError) as error:
         logger.warning("Dropped a %s event: %s", expected, error)
         return None
     size = len(encoded)  # ensure_ascii output, so characters == UTF-8 bytes
+    queued = QueuedEvent(
+        encoded=encoded, size=size, capped=expected != "experiment.exposure"
+    )
+    # `_server_event_bytes` is never more than `size`, so only a larger event pays
+    # for measuring.
+    if size > MAX_EVENT_BYTES and _server_event_bytes(encoded) > MAX_EVENT_BYTES:
+        logger.warning(
+            "Dropped %s: larger than the server's 128KB per-event limit",
+            _mask_key(queued.label, api_key),
+        )
+        return None
     if size + _BATCH_ENVELOPE_BYTES > MAX_BATCH_BYTES:
         logger.warning(
             "Dropped a %s event: larger than the 10MB request limit", expected
         )
         return None
-    return QueuedEvent(
-        encoded=encoded, size=size, capped=expected != "experiment.exposure"
-    )
+    return queued
 
 
 class PendingEvents:

@@ -41,7 +41,8 @@ MAX_REGISTRATIONS_AND_ENDINGS_PER_BATCH = 50
 MAX_QUEUED_EVENTS = 10_000
 # The server refuses an ingest-key body over 10MB with a 413; stay a little under it.
 MAX_BATCH_BYTES = 10 * 1024 * 1024 - 1024
-# The server rejects one event over 128KB, measured by `_server_event_bytes`.
+# The server rejects any event over 128KB (131,072 bytes) by its own measure, which
+# `_server_event_bytes` never exceeds.
 MAX_EVENT_BYTES = 128 * 1024
 # What the server strips from every string before measuring: control characters
 # other than tab, newline and carriage return.
@@ -94,19 +95,43 @@ def _as_the_server_parses(value: Any) -> Any:
     return value
 
 
+def _float_lower_bound(text: str) -> int:
+    """A stand-in for the float `text` that serializes to at most as many bytes as
+    any writer prints it in.
+
+    Ruby's JSON writer can print a float shorter than Python does (`1e+15`, not
+    `1000000000000000.0`), but never with fewer characters than its significant
+    digits plus a minus sign; an int of that many 1s takes that many bytes.
+    """
+    mantissa = text.lower().partition("e")[0]
+    digits = mantissa.lstrip("-").replace(".", "").strip("0")
+    return int("1" * (max(len(digits), 1) + mantissa.startswith("-")))
+
+
+# Only a `\b`, `\f` or `\uXXXX` escape, a `null` in a list or a float needs the walk
+# in `_server_event_bytes`; a match inside a string just costs a slower measure.
+_NEEDS_WALK = re.compile(r"\\[bfu]|[\[,]null|[:,\[]-?\d+[.eE]")
+
+
 def _server_event_bytes(encoded: str) -> int:
     """At most the size the server measures `encoded` at, so no event it would
     accept is dropped.
 
     The server re-serializes the event with non-ASCII characters raw, where
-    `encoded` escapes them. Rails escapes `<`, `>` and `&` and writes floats at least
-    as long as Python does, which only makes its copy longer; a lone surrogate, which
-    has no UTF-8 form, is counted as nothing.
+    `encoded` escapes them, and Rails escapes `<`, `>` and `&`, which only makes its
+    copy longer. Parsing keeps the last of two keys `json.dumps` wrote the same (`1`
+    and `"1"`), as Rails does. A lone surrogate, which has no UTF-8 form, is counted
+    as nothing. An event too deeply nested to walk is counted as sent: the server
+    can't parse it either.
     """
     try:
-        event = _as_the_server_parses(json.loads(encoded))
+        if not _NEEDS_WALK.search(encoded):
+            return len(json.dumps(json.loads(encoded), separators=(",", ":")))
+        event = _as_the_server_parses(
+            json.loads(encoded, parse_float=_float_lower_bound)
+        )
     except RecursionError:
-        return 0
+        return len(encoded)
     measured = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
     return len(measured.encode("utf-8", errors="ignore"))
 
@@ -138,17 +163,17 @@ def serialize_event(
     queued = QueuedEvent(
         encoded=encoded, size=size, capped=expected != "experiment.exposure"
     )
+    if size + _BATCH_ENVELOPE_BYTES > MAX_BATCH_BYTES:
+        logger.warning(
+            "Dropped a %s event: larger than the 10MB request limit", expected
+        )
+        return None
     # `_server_event_bytes` is never more than `size`, so only a larger event pays
     # for measuring.
     if size > MAX_EVENT_BYTES and _server_event_bytes(encoded) > MAX_EVENT_BYTES:
         logger.warning(
             "Dropped %s: larger than the server's 128KB per-event limit",
             _mask_key(queued.label, api_key),
-        )
-        return None
-    if size + _BATCH_ENVELOPE_BYTES > MAX_BATCH_BYTES:
-        logger.warning(
-            "Dropped a %s event: larger than the 10MB request limit", expected
         )
         return None
     return queued

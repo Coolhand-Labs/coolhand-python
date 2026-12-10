@@ -1228,10 +1228,11 @@ class CoolhandClient:
         warning until the queue has drained.
         """
         try:
-            if not (self.config.get("api_key") or "").strip():
+            api_key = (self.config.get("api_key") or "").strip()
+            if not api_key:
                 logger.debug("No API key configured, skipping experiment event")
                 return
-            queued = serialize_event(event_type, event)
+            queued = serialize_event(event_type, event, api_key=api_key)
             if queued is None:
                 return
             budget = self.config.get("max_queued_bytes")

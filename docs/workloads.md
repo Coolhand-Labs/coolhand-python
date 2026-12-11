@@ -2,13 +2,22 @@
 
 `search_workloads` lists your workloads, the groups of prompt templates that make up one
 task or agent, optionally with a cost and performance `metrics` rollup per workload, via
-`GET /api/v2/workloads`. It is read-only, and there is no per-workload endpoint.
+`GET /api/v2/workloads`, and `get_workload` fetches one by hashid or slug via
+`GET /api/v2/workloads/{id}`. Both are read-only. To create or rename a workload, see
+[declared-workloads.md](./declared-workloads.md).
 
 It requires your **private** API key. The public key is write-only on this API and is
 rejected exactly like an invalid key.
 
 A workload's `id` is its **hashid**, a string, never an integer. It is what the
 `workload_id` filter on `search_templates` and `search_logs` expects.
+
+A workload also has a `slug`, derived from its name (unique per client,
+case-insensitive), and a `url`, its canonical dashboard link (the slug is the last
+segment, e.g. `https://coolhandlabs.com/c/<client>/workloads/Super-Agent`). `slug` is
+`None` for a workload the server's backfill has not reached yet, and it **changes when
+the workload is renamed**, so store `id` (or your key) rather than the slug. Both keys
+are absent from a server that predates slugs.
 
 **There is no `client_id`.** The client is always derived from the authenticating API
 key.
@@ -71,6 +80,8 @@ A `SearchWorkloadsResponse` — a dict with `workloads` (ordered by name) and `p
     "workloads": [
         {
             "id": "j35494sql6yd",          # hashid
+            "slug": "Agent-Engineering",   # str | None
+            "url": "https://coolhandlabs.com/c/acme/workloads/Agent-Engineering",
             "name": "Agent Engineering",
             "description": None,
             "archived": False,
@@ -103,6 +114,22 @@ rows returned.
 exceed the sum of the templates' own `log_count`, which counts only directly-collected
 client logs.
 
+## `get_workload(workload_id)`
+
+```python
+workload = ch.get_workload("j35494sql6yd")      # by hashid
+same_one = ch.get_workload("Agent-Engineering")  # by slug, case-insensitive
+```
+
+`workload_id` is the workload's hashid **or its slug**, passed through as the path
+segment (URL-encoded, case preserved). Nothing is resolved client-side. Archived and
+system workloads are returned too, unlike the list. The result has the same fields as a
+`search_workloads` row, without `metrics` or `templates`. Mutations (`upsert`) take the
+key only, never a slug.
+
+A blank or non-string `workload_id`, or a `.`/`..` segment, raises `ValueError` before
+any request. An unknown id or slug, or one belonging to another client, is a `404`.
+
 ## Errors
 
 Raises `CoolhandAPIError` on any non-2xx response, with the HTTP status on `.status` and
@@ -111,6 +138,7 @@ the server's body in the message (`{"errors": {"<field>": ["msg"]}}` on a `422`)
 | Status | When |
 |---|---|
 | `401` | No API key, an invalid key, or the public key (which cannot read) |
+| `404` | `get_workload` only: no workload with that hashid or slug for this client |
 | `422` | A malformed `since`/`until`, a `since` not before `until`, a window over 365 days, or a bad `days_back`. The window is only checked when `include_metrics` is set |
 | `504` | An aggregate exceeded the server's statement timeout. Retryable: narrow with `search` or a smaller `per` |
 

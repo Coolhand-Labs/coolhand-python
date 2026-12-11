@@ -157,6 +157,10 @@ ch.template_service.upsert(
 Only the fields you pass are sent, so an update changes only those. The key is immutable;
 a new `name` renames. The record is returned; `201` means created and `200` updated.
 
+A returned workload includes `slug` (name-derived, `None` until backfilled, changes on
+rename) and `url` (the dashboard link). These calls take the key only, never a slug; to
+fetch a workload by slug see [workloads.md](./workloads.md).
+
 The route is a glob over the key: `/` stays literal and every other reserved character is
 percent-encoded, so `Parser#call/squish:L2` is requested as `Parser%23call/squish%3AL2`.
 Blank keys and `.`, `..` or empty path segments are rejected with `ValueError` before any

@@ -125,6 +125,25 @@ class TestRequestShape:
         service.upsert("k", name="N", reporter="app")
         assert service._opener.sent == {"name": "N", "reporter": "app"}
 
+    def test_workload_response_slug_and_url_are_returned_and_no_slug_is_sent(self):
+        body = {
+            "id": "abc",
+            "slug": "Parser-call",
+            "url": "https://coolhandlabs.com/c/acme/workloads/Parser-call",
+            "name": "Parser#call",
+        }
+        service = build(WorkloadService, body, status=201)
+
+        created = service.upsert("Parser", name="Parser#call")
+
+        assert created["slug"] == "Parser-call"
+        assert created["url"] == body["url"]
+        assert service._opener.request.full_url.endswith("/by_key/Parser")
+        assert service._opener.sent == {"name": "Parser#call"}
+
+        unfilled = build(WorkloadService, {**body, "slug": None})
+        assert unfilled.upsert("Parser")["slug"] is None
+
     def test_workload_description_sent(self):
         service = build(WorkloadService)
         service.upsert("W", name="N", description="D", reporter="app")

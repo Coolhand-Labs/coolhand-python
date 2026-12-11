@@ -1,18 +1,19 @@
 """Read and upsert access to the workloads endpoint.
 
-Wraps `GET /api/v2/workloads` and `PUT /api/v2/workloads/by_key/{key}`. Both require
-the client's **private** API key — the public key is write-only on this API and is
-rejected exactly like an invalid one. There is no per-workload read endpoint.
+Wraps `GET /api/v2/workloads`, `GET /api/v2/workloads/{id}` and
+`PUT /api/v2/workloads/by_key/{key}`. All require the client's **private** API key —
+the public key is write-only on this API and is rejected exactly like an invalid one.
 """
 
 import asyncio
 from datetime import datetime
-from typing import Any
+from typing import Any, cast
 
 from ._read_service import (
     QueryValue,
     ReadService,
     _by_key_url,
+    _encode_path_id,
     _pagination_from_headers,
     _put_json,
     _window_filters,
@@ -116,6 +117,37 @@ class WorkloadService(ReadService):
             "pagination": _pagination_from_headers(headers, page, per),
         }
 
+    def get_workload(self, workload_id: str) -> WorkloadSummary:
+        """Get a single workload by hashid or slug.
+
+        The slug is the last segment of the workload's dashboard `url` and matches
+        case-insensitively; it is passed through as the path segment, never resolved
+        client-side. A slug changes when the workload is renamed, so store the hashid
+        for anything long-lived. `upsert` takes the key only, never a slug.
+
+        Archived and system workloads are returned like any other. The result has the
+        same fields as a `search_workloads` row, without `metrics` or `templates`.
+
+        Args:
+            workload_id: The workload hashid or slug.
+
+        Raises:
+            ValueError: If `workload_id` is blank, not a string, or a relative path
+                segment. Raised before any request is made.
+            CoolhandAPIError: On a non-2xx response, with `status` set — `401` for a
+                missing/invalid/public key, `404` for an unknown id or slug or one
+                belonging to another client. Also raised, with `status` left `None`,
+                on a transport failure or a body that is not a JSON object.
+        """
+        encoded_id = _encode_path_id(workload_id, "workload_id", "get_workload")
+        url = f"{self.config['base_url']}{WORKLOADS_ENDPOINT}/{encoded_id}"
+
+        body, _headers = self._get_json_object(url, "Workload")
+
+        workload = cast(WorkloadSummary, body)
+        self._log(f"Fetched workload {workload.get('id', 'unknown')}")
+        return workload
+
     def upsert(
         self,
         key: str,
@@ -138,7 +170,8 @@ class WorkloadService(ReadService):
 
         Returns:
             The workload record as returned by the server (`201` created, `200`
-            updated).
+            updated), including its `slug` (may be `None`) and `url`. A slug is never
+            sent: the key identifies the workload.
 
         Raises:
             ValueError: If `key` is invalid or contains a `.`/`..`/empty path segment,

@@ -278,13 +278,16 @@ Invalid declarations raise `ValueError` before your code runs. `WorkloadService.
 
 ## Reading Workloads and Cost Metrics
 
-`search_workloads` lists your workloads, and `include_metrics` adds the dashboard's cost and performance numbers to workloads and templates, over a rolling `days_back` window or an explicit `since`/`until` one. `search_logs` returns a per-log `cost` and can filter and sort on it, and `failure_summary` rolls failed requests up by error pattern. All need your **private** API key:
+`search_workloads` lists your workloads (each with a name-derived `slug` and a dashboard `url`), `get_workload` fetches one by hashid or slug, and `include_metrics` adds the dashboard's cost and performance numbers to workloads and templates, over a rolling `days_back` window or an explicit `since`/`until` one. `search_logs` returns a per-log `cost` and can filter and sort on it, and `failure_summary` rolls failed requests up by error pattern. All need your **private** API key:
 
 ```python
 from datetime import datetime, timezone
 
 workloads = ch.search_workloads(include_metrics=True, days_back=30)['workloads']
 workloads[0]['metrics']['total_cost']
+workloads[0]['url']  # dashboard link, e.g. https://coolhandlabs.com/c/<client>/workloads/Super-Agent
+
+workload = ch.get_workload('Super-Agent')  # by hashid or slug
 
 logs = ch.search_logs(
     since=datetime(2026, 9, 1, tzinfo=timezone.utc),
@@ -394,7 +397,7 @@ See [Verifying Interception in Your Tests](./docs/testing.md) for what it catche
 - [Reading Step Templates](./docs/step-templates.md) — list the skills and recurring steps detected in captured agent sessions, with run and efficiency metrics, using the private API key
 - [Declared Workloads and Templates](./docs/declared-workloads.md) — declare the workload/template of captured calls with `with_context`, and create or rename them with `upsert` (private API key)
 - [Examples and live smoke tests](./examples/README.md) — runnable examples, plus `make live-examples` to validate OpenAI and Anthropic calls against real keys
-- [Reading Workloads](./docs/workloads.md) — list workloads with cost and performance metrics over a rolling or explicit window
+- [Reading Workloads](./docs/workloads.md) — list or fetch workloads (by hashid or slug) with cost and performance metrics over a rolling or explicit window
 - [Reading Realized Savings](./docs/savings.md) — get what switching templates or models has saved you, in total and per workload, using the private API key
 - [Reading Logs](./docs/logs.md) — search logs by cost, time window and more, and fetch one log's content and cost breakdown, summarize failures by error pattern
 - [Reading the Help Center](./docs/help-center.md) — search and read Coolhand's help center articles with `HelpCenterDocs`, no API key required

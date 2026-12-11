@@ -370,6 +370,23 @@ class Coolhand(CoolhandClient):
             per=per,
         )
 
+    def get_workload(self, workload_id: str) -> WorkloadSummary:
+        """Get one workload by hashid or slug.
+
+        Requires the **private** API key. The slug is the last segment of the
+        workload's dashboard `url`, matched case-insensitively. It changes if the
+        workload is renamed, so store the hashid `id`.
+
+        See `WorkloadService.get_workload` for the full error reference.
+
+        Raises:
+            ValueError: If `workload_id` is blank, not a string, or a relative path
+                segment.
+            CoolhandAPIError: On a non-2xx response, with the HTTP status on `status`
+                (`404` for an unknown id or slug or one belonging to another client).
+        """
+        return self._workload_service.get_workload(workload_id)
+
     @property
     def savings_service(self) -> SavingsService:
         """Get the savings service instance."""

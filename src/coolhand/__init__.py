@@ -508,22 +508,19 @@ class Coolhand(CoolhandClient):
         )
 
     def get_workload(self, workload_id: str) -> WorkloadSummary:
-        """Get a single workload by hashid.
+        """Get one workload by hashid or slug.
 
-        Requires the **private** API key. Archived and system workloads are reachable
-        here by id with no opt-in flag. Returns the same fields as a `search_workloads`
-        row, without `metrics` or `templates`.
+        Requires the **private** API key. The slug is the last segment of the
+        workload's dashboard `url`, matched case-insensitively. It changes if the
+        workload is renamed, so store the hashid `id`.
 
-        Args:
-            workload_id: The workload hashid, i.e. the `id` field from
-                `search_workloads`.
+        See `WorkloadService.get_workload` for the full error reference.
 
         Raises:
             ValueError: If `workload_id` is blank, not a string, or a relative path
                 segment.
             CoolhandAPIError: On a non-2xx response, with the HTTP status on `status`
-                (`404` for an unknown id or one belonging to another client; `504`
-                is retryable as is).
+                (`404` for an unknown id or slug or one belonging to another client).
         """
         return self._workload_service.get_workload(workload_id)
 

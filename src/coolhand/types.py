@@ -388,9 +388,15 @@ WorkloadMaturityOverride = Literal["development", "maturing", "stable"]
 
 
 class WorkloadSummary(TypedDict, total=False):
-    """A workload row, as `GET /api/v2/workloads` and `.../workloads/{id}` render it."""
+    """A workload as rendered by the list and single-workload endpoints."""
 
     id: str  # The workload hashid (a string, never the integer primary key)
+    # Name-derived, unique per client, case-insensitive. None until the server-side
+    # backfill reaches the row, and it changes when the workload is renamed, so key on
+    # `id`. Absent from a server that predates slugs.
+    slug: str | None
+    # Canonical absolute dashboard URL. Absent from a server that predates slugs.
+    url: str
     name: str
     description: str | None
     external_key: str | None  # The key from `upsert`; null if never declared by key

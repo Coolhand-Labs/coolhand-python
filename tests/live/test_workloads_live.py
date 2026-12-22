@@ -1,4 +1,4 @@
-"""End-to-end proof of `search_workloads` against a REAL Coolhand server.
+"""End-to-end proof of `search_workloads` and `get_workload` against a REAL server.
 
 Nothing here is mocked. Run it with `make test-live` (the environment it needs is
 described in `test_templates_live.py`). Every request is read-only.
@@ -12,6 +12,9 @@ from coolhand import CoolhandAPIError, WorkloadService
 
 from .live_env import LIVE_API_KEY, assert_metrics_shape
 from .live_env import live_service as _live_service
+
+MATURITY_OVERRIDES = {"development", "maturing", "stable"}
+MATURITIES = MATURITY_OVERRIDES | {"dormant"}
 
 
 def live_service(api_key: str = LIVE_API_KEY) -> WorkloadService:
@@ -30,6 +33,11 @@ def assert_workload_shape(workload: dict) -> None:
     assert workload["last_activity"] is None or isinstance(
         workload["last_activity"], str
     )
+    for field in ["external_key", "reporter"]:
+        assert workload[field] is None or isinstance(workload[field], str)
+    assert workload["maturity"] in MATURITIES | {None}
+    assert workload["maturity_override"] in MATURITY_OVERRIDES | {None}
+    assert isinstance(workload["archive_suggested"], bool)
 
 
 class TestSearchWorkloadsLive:
@@ -115,6 +123,29 @@ class TestSearchWorkloadsLive:
         assert excinfo.value.status == 422
 
 
+# Moves with traffic, so a read-after-read comparison would be flaky.
+VOLATILE_FIELDS = {"log_count", "last_activity"}
+
+
+class TestGetWorkloadLive:
+    def test_returns_the_same_workload_the_list_does(self):
+        listed = live_service().search_workloads(per=1)["workloads"][0]
+
+        workload = live_service().get_workload(listed["id"])
+
+        assert_workload_shape(workload)
+        assert "metrics" not in workload
+        assert "templates" not in workload
+        stable = set(listed) - VOLATILE_FIELDS
+        assert {k: workload[k] for k in stable} == {k: listed[k] for k in stable}
+
+    def test_an_unknown_id_is_a_404(self):
+        with pytest.raises(CoolhandAPIError) as excinfo:
+            live_service().get_workload("definitelynotaworkload")
+
+        assert excinfo.value.status == 404
+
+
 class TestAuthenticationLive:
     def test_no_api_key_is_a_401(self):
         with pytest.raises(CoolhandAPIError) as excinfo:
@@ -125,5 +156,13 @@ class TestAuthenticationLive:
     def test_an_invalid_api_key_is_a_401(self):
         with pytest.raises(CoolhandAPIError) as excinfo:
             live_service(api_key="ch_priv_definitely_not_a_real_key").search_workloads()
+
+        assert excinfo.value.status == 401
+
+    def test_get_workload_with_an_invalid_api_key_is_a_401(self):
+        with pytest.raises(CoolhandAPIError) as excinfo:
+            live_service(api_key="ch_priv_definitely_not_a_real_key").get_workload(
+                "j35494sql6yd"
+            )
 
         assert excinfo.value.status == 401

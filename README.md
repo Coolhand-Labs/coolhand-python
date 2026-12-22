@@ -278,13 +278,15 @@ Invalid declarations raise `ValueError` before your code runs. `WorkloadService.
 
 ## Reading Workloads and Cost Metrics
 
-`search_workloads` lists your workloads, and `include_metrics` adds the dashboard's cost and performance numbers to workloads and templates, over a rolling `days_back` window or an explicit `since`/`until` one. `search_logs` returns a per-log `cost` and can filter and sort on it, and `failure_summary` rolls failed requests up by error pattern. All need your **private** API key:
+`search_workloads` lists your workloads, `get_workload(id)` fetches one by its hashid, and `include_metrics` adds the dashboard's cost and performance numbers to workloads and templates, over a rolling `days_back` window or an explicit `since`/`until` one. `search_logs` returns a per-log `cost` and can filter and sort on it, and `failure_summary` rolls failed requests up by error pattern. All need your **private** API key:
 
 ```python
 from datetime import datetime, timezone
 
 workloads = ch.search_workloads(include_metrics=True, days_back=30)['workloads']
 workloads[0]['metrics']['total_cost']
+
+workload = ch.get_workload(workloads[0]['id'])
 
 logs = ch.search_logs(
     since=datetime(2026, 9, 1, tzinfo=timezone.utc),

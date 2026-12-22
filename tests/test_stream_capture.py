@@ -726,7 +726,7 @@ def test_sync_abandoned_multibyte_stream_drops_a_split_trailing_character(
 
 def _bare_capture(text="data: x\n\n"):
     capture = interceptor._StreamCapture(
-        SimpleNamespace(status_code=200, headers={}), {}, time.time()
+        SimpleNamespace(status_code=200, headers={}), {}, time.perf_counter()
     )
     capture.add(text.encode())
     return capture

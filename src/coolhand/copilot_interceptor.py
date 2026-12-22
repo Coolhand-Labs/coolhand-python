@@ -468,6 +468,7 @@ def patch() -> bool:
         multi = method == _SEND_AND_WAIT_METHOD
 
         start = time.time()
+        started = time.perf_counter()
         req_data: RequestData | None = None
         try:
             p = params or {}
@@ -557,7 +558,11 @@ def patch() -> bool:
             # must not also log its request again as an error.
             if still_owned and not entry["messages"]:
                 try:
-                    _handler(req_data, None, str(e))
+                    _handler(
+                        {**req_data, "duration": time.perf_counter() - started},
+                        None,
+                        str(e),
+                    )
                 except Exception:
                     logger.debug("Copilot handler error on error path", exc_info=True)
             raise

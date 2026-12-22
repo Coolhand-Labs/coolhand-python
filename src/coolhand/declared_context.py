@@ -1,9 +1,10 @@
 """Ambient workload/template identity for captured LLM calls.
 
-`with_context(...)` declares which workload (and optionally template) the LLM calls made
-inside it belong to. The declaration is snapshotted when a call is *captured* and
-travels in the payload as `llm_request_log.declared`, so the background sender never
-needs to read the context. The server skips log-to-template matching for declared logs.
+`with_context(...)` declares which workload (and optionally template, and experiment
+arm) the LLM calls made inside it belong to. The declaration is snapshotted when a call
+is *captured* and travels in the payload as `llm_request_log.declared`, so the
+background sender never needs to read the context. The server skips log-to-template
+matching for logs with a declared workload or template.
 
 The declaration lives in a `contextvars.ContextVar`: it follows `await` and tasks
 created by `asyncio`, but is **not** inherited by plain `threading.Thread` or
@@ -15,14 +16,18 @@ import contextvars
 import copy
 import functools
 import inspect
+import logging
+import re
 import unicodedata
 from collections.abc import Callable, Mapping
 from types import TracebackType
-from typing import Any, TypeVar
+from typing import Any, TypeGuard, TypeVar
 
 from .types import RequestData
 
 F = TypeVar("F", bound=Callable[..., Any])
+
+logger = logging.getLogger(__name__)
 
 _declared: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
     "coolhand_declared", default=None
@@ -43,6 +48,15 @@ MAX_DESCRIPTION_LENGTH = 1000
 # Only these fields are forwarded; the server rejects or ignores anything else.
 _WORKLOAD_TEXT_FIELDS = ("name", "description")
 _TEMPLATE_TEXT_FIELDS = ("name",)
+
+# Mirror the server's `Experiment::KEY_FORMAT` and `DeclaredExperimentTag`.
+_EXPERIMENT_KEY_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:#/?!-]*")
+_FINGERPRINT_RE = re.compile(r"[0-9a-f]{1,64}")
+_MAX_EXPERIMENT_ARM_LENGTH = 100
+
+# Marks an invalid experiment tag, which clears an enclosing one.
+_INVALID_EXPERIMENT: dict[str, str] = {}
+_warned_invalid_experiment = False
 
 
 def _require_encodable(value: str, label: str) -> None:
@@ -133,6 +147,50 @@ def optional_reporter(reporter: Any, label: str = "reporter") -> str | None:
     return text
 
 
+def _experiment_key_like(value: Any, max_length: int) -> TypeGuard[str]:
+    return (
+        isinstance(value, str)
+        and len(value) <= max_length
+        and _EXPERIMENT_KEY_RE.fullmatch(value) is not None
+    )
+
+
+def _clean_experiment(value: Any) -> dict[str, str]:
+    """The experiment tag to declare, or `_INVALID_EXPERIMENT`.
+
+    Unlike a bad workload or template, a bad tag never raises: it is dropped, with one
+    warning per process, so it can't break the caller's LLM call or flood its logs when
+    every call is wrapped.
+    """
+    global _warned_invalid_experiment
+    if isinstance(value, Mapping):
+        key, arm, fingerprint = (value.get(f) for f in ("key", "arm", "fingerprint"))
+        fingerprint_ok = fingerprint is None or (
+            isinstance(fingerprint, str)
+            and _FINGERPRINT_RE.fullmatch(fingerprint) is not None
+        )
+        if (
+            _experiment_key_like(key, MAX_KEY_LENGTH)
+            and _experiment_key_like(arm, _MAX_EXPERIMENT_ARM_LENGTH)
+            and fingerprint_ok
+        ):
+            tag = {"key": key, "arm": arm}
+            if isinstance(fingerprint, str):
+                tag["fingerprint"] = fingerprint
+            return tag
+    if not _warned_invalid_experiment:
+        _warned_invalid_experiment = True
+        logger.warning(
+            "with_context: experiment ignored. It needs a 'key' (at most %d "
+            "characters) and an 'arm' (at most %d) made of letters, digits and "
+            "'_.:#/?!-', and an optional lowercase hex 'fingerprint'. Later invalid "
+            "experiment tags are dropped without a warning.",
+            MAX_KEY_LENGTH,
+            _MAX_EXPERIMENT_ARM_LENGTH,
+        )
+    return _INVALID_EXPERIMENT
+
+
 class _Scope:
     """Context manager + decorator returned by `with_context`."""
 
@@ -141,10 +199,12 @@ class _Scope:
         reporter: str | None,
         workload: dict[str, str] | None,
         template: dict[str, str] | None,
+        experiment: dict[str, str] | None = None,
     ) -> None:
         self._reporter = reporter
         self._workload = workload
         self._template = template
+        self._experiment = experiment
 
     def _merged(self) -> dict[str, Any]:
         merged: dict[str, Any] = dict(_declared.get() or {})
@@ -158,6 +218,11 @@ class _Scope:
                 merged.pop("template", None)
         if self._template is not None:
             merged["template"] = dict(self._template)
+        if self._experiment is _INVALID_EXPERIMENT:
+            # So this block's calls never count toward the outer arm.
+            merged.pop("experiment", None)
+        elif self._experiment is not None:
+            merged["experiment"] = dict(self._experiment)
 
         template = merged.get("template")
         if template and "id" not in template and "workload" not in merged:
@@ -250,6 +315,7 @@ def with_context(
     reporter: str | None = None,
     workload: Mapping[str, Any] | None = None,
     template: Mapping[str, Any] | None = None,
+    experiment: Mapping[str, Any] | None = None,
 ) -> _Scope:
     """Declare the workload/template for LLM calls captured inside the block.
 
@@ -269,10 +335,18 @@ def with_context(
             find-or-created server-side.
         template: `{"id": ...}` or `{"key": ...}`, optionally with `name`. A template
             `key` needs a workload in this or an enclosing block.
+        experiment: `{"key": ..., "arm": ..., "fingerprint": ...}`, the A/B test arm
+            the calls ran under, sent as `declared.experiment` even with no workload or
+            template. `key` (at most 255 characters) and `arm` (at most 100) are made of
+            letters, digits and `_.:#/?!-`; `fingerprint` is optional, 1-64 lowercase
+            hex. It replaces an enclosing tag as a whole. An invalid one is never
+            raised: it is dropped with one warning per process, and clears the
+            enclosing tag.
 
     Raises:
-        ValueError: At call time (for a malformed argument) or on entering the block
-            (for a template `key` with no workload), before any code inside runs.
+        ValueError: At call time (for a malformed workload, template or reporter) or
+            on entering the block (for a template `key` with no workload), before any
+            code inside runs.
 
     Example:
         >>> with with_context(
@@ -290,6 +364,7 @@ def with_context(
         _clean_identity("template", template, _TEMPLATE_TEXT_FIELDS)
         if template is not None
         else None,
+        _clean_experiment(experiment) if experiment is not None else None,
     )
 
 

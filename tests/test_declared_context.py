@@ -574,3 +574,109 @@ class TestPayload:
             httpx.Client(transport=httpx.MockTransport(_ok)).post(LLM_URL, json={})
         assert len(_delivered_payloads(client, opener)) == 1
         response.read.assert_called_once()
+
+
+TAG = {"key": "TicketTriage#call/haiku_is_enough", "arm": "challenger"}
+
+
+@pytest.fixture
+def fresh_experiment_warning(monkeypatch):
+    from coolhand import declared_context
+
+    monkeypatch.setattr(declared_context, "_warned_invalid_experiment", False)
+
+
+class TestExperimentTag:
+    def test_tag_alone_is_declared(self):
+        with with_context(experiment={**TAG, "fingerprint": "3f9a1c2b4d5e"}):
+            assert snapshot() == {"experiment": {**TAG, "fingerprint": "3f9a1c2b4d5e"}}
+
+    def test_none_fingerprint_counts_as_not_given(self):
+        with with_context(experiment={**TAG, "fingerprint": None}):
+            assert snapshot() == {"experiment": TAG}
+
+    def test_only_key_arm_and_fingerprint_are_forwarded(self):
+        with with_context(experiment={**TAG, "extra": "x"}):
+            assert snapshot() == {"experiment": TAG}
+
+    def test_sits_beside_workload_and_template(self):
+        with with_context(workload={"key": "W"}, template={"key": "W/t"}):
+            with with_context(experiment=TAG):
+                assert snapshot() == {
+                    "workload": {"key": "W"},
+                    "template": {"key": "W/t"},
+                    "experiment": TAG,
+                }
+
+    def test_inner_tag_replaces_outer_as_a_whole(self):
+        with with_context(experiment={**TAG, "fingerprint": "abc"}):
+            with with_context(experiment={"key": "other", "arm": "champion"}):
+                assert snapshot()["experiment"] == {"key": "other", "arm": "champion"}
+            assert snapshot()["experiment"] == {**TAG, "fingerprint": "abc"}
+
+    @pytest.mark.parametrize("inner", [{}, {"experiment": None}])
+    def test_inner_without_tag_inherits_it_even_with_a_new_workload(self, inner):
+        with with_context(workload={"key": "A"}, experiment=TAG):
+            with with_context(workload={"key": "B"}, **inner):
+                assert snapshot() == {"workload": {"key": "B"}, "experiment": TAG}
+
+    def test_invalid_inner_tag_clears_the_outer_one(self, fresh_experiment_warning):
+        with with_context(workload={"key": "W"}, experiment=TAG):
+            with with_context(experiment={"key": "bad key", "arm": "a"}):
+                assert snapshot() == {"workload": {"key": "W"}}
+            assert snapshot()["experiment"] == TAG
+
+    def test_invalid_tag_alone_declares_nothing(self, fresh_experiment_warning):
+        with with_context(experiment={"key": "k"}):
+            assert snapshot() is None
+
+    @pytest.mark.parametrize(
+        "bad",
+        [
+            "TicketTriage#call",
+            {"key": "k"},
+            {"arm": "a"},
+            {"key": "", "arm": "a"},
+            {"key": "-leading", "arm": "a"},
+            {"key": "k", "arm": "has space"},
+            {"key": "k", "arm": "ünïcode"},
+            {"key": "k\n", "arm": "a"},
+            {"key": "k" * 256, "arm": "a"},
+            {"key": "k", "arm": "a" * 101},
+            {"key": 1, "arm": "a"},
+            {"key": "k", "arm": "a", "fingerprint": "ABC"},
+            {"key": "k", "arm": "a", "fingerprint": ""},
+            {"key": "k", "arm": "a", "fingerprint": "a" * 65},
+            {"key": "k", "arm": "a", "fingerprint": 12},
+        ],
+    )
+    def test_invalid_tag_is_dropped_never_raised(self, bad, fresh_experiment_warning):
+        with with_context(workload={"key": "W"}, experiment=bad):
+            assert snapshot() == {"workload": {"key": "W"}}
+
+    def test_longest_valid_key_arm_and_fingerprint(self):
+        tag = {"key": "K" * 255, "arm": "a" * 100, "fingerprint": "f" * 64}
+        with with_context(experiment=tag):
+            assert snapshot() == {"experiment": tag}
+
+    def test_every_allowed_character(self):
+        tag = {"key": "Aa0_.:#/?!-", "arm": "z9-!?"}
+        with with_context(experiment=tag):
+            assert snapshot() == {"experiment": tag}
+
+    def test_warns_once_per_process(self, caplog, fresh_experiment_warning):
+        with caplog.at_level(logging.WARNING, logger="coolhand.declared_context"):
+            with_context(experiment={"key": "k"})
+            with_context(experiment={"arm": "a"})
+        assert len(caplog.records) == 1
+        assert "experiment ignored" in caplog.records[0].getMessage()
+
+    def test_sent_as_declared_experiment(self, client_and_opener, patched_httpx):
+        client, opener, _ = client_and_opener
+        with with_context(experiment={**TAG, "fingerprint": "abc123"}):
+            httpx.Client(transport=httpx.MockTransport(_ok)).post(LLM_URL, json={})
+
+        (payload,) = _delivered_payloads(client, opener)
+        assert payload["llm_request_log"]["declared"] == {
+            "experiment": {**TAG, "fingerprint": "abc123"}
+        }

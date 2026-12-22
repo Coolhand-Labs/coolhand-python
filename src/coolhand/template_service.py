@@ -24,7 +24,7 @@ from ._read_service import (
     _encode_path_id,
     _flatten_workload,
     _pagination_from_headers,
-    _put_json,
+    _send_json,
     _window_filters,
     _with_query,
 )
@@ -261,10 +261,11 @@ class TemplateService(ReadService):
         if reporter is not None:
             payload["reporter"] = optional_reporter(reporter, f"{label}: reporter")
 
-        status, body = _put_json(
+        status, body = _send_json(
             self._opener,
             url,
             payload,
+            method="PUT",
             api_key=self.api_key,
             timeout=self.timeout,
             label="Template",

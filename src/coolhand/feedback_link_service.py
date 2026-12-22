@@ -314,7 +314,7 @@ class FeedbackLinkService:
             raise CoolhandAPIError(f"Feedback link request failed: {error}") from error
         except ValueError as error:
             # Type only, no chained cause: the original quotes the API key (see
-            # _read_service._put_json).
+            # _read_service._send_json).
             raise CoolhandAPIError(
                 f"Feedback link request failed: {type(error).__name__}"
             ) from None

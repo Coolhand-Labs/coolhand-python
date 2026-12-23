@@ -53,8 +53,13 @@ _STATUS_CACHE_SECONDS = 60.0
 # experiment this process has just reported, isn't reported unknown for a minute.
 _FAILED_STATUS_CACHE_SECONDS = 5.0
 # Callers wait on the status read before an assignment, so a hung API must cost them
-# seconds, not the SDK-wide 30s request timeout.
+# seconds, not the SDK-wide 30s request timeout. This is both the per-socket-operation
+# timeout and, with `request_timeout` if lower, the total wall-clock deadline of a call.
 _STATUS_TIMEOUT_SECONDS = 5.0
+# Fetches that outlived their deadline keep their daemon thread until the socket gives
+# up (a server dripping a byte at a time can hold it for a long while). At most one runs
+# per key, and at most this many in all; past that, calls answer None without a request.
+_MAX_STATUS_FETCHES = 16
 _STATUSES = get_args(ExperimentStatus)
 
 
@@ -63,6 +68,8 @@ class _StatusEntry:
         self.expires_at = expires_at
         self.value: ExperimentStatusInfo | None = None
         self.done = threading.Event()
+        # When every caller stops waiting for this entry's fetch (monotonic).
+        self.deadline_at = 0.0
 
 
 # Every live service, so a fork() child can reset all of them (see below).
@@ -155,6 +162,8 @@ class ExperimentService(ReadService):
     def _init_status_cache(self) -> None:
         self._status_cache: dict[str, _StatusEntry] = {}
         self._status_lock = threading.Lock()
+        # Keys whose fetch thread is still running, so a hung fetch is never doubled.
+        self._status_inflight: dict[str, threading.Thread] = {}
 
     def list_experiments(
         self,
@@ -381,17 +390,20 @@ class ExperimentService(ReadService):
 
         Works with the ingest key, which reads only experiments Squishling reported, as
         well as the private key. Each answer is cached per key for 60 seconds (a 404 or
-        failure for 5), and concurrent calls for one key share a request. Connecting and
-        each read time out after 5 seconds (or `request_timeout`, if lower), so the
-        request can take longer in total; callers waiting on another thread's request
-        stop waiting after 6 seconds.
+        failure for 5), and concurrent calls for one key share a request. The whole call
+        has a deadline of 5 seconds (or `request_timeout`, if lower), covering DNS,
+        connecting and reading however slowly the server answers: the request runs on
+        a daemon thread, and a caller that reaches the deadline gets `None`. A request
+        that outlives its deadline is not repeated for that key until it ends.
 
         Returns:
             `{key, status, started_at, evaluate_at, ended_at, revisions}`, or `None` for
             an unknown key, any error or a timeout. Never raises.
         """
         try:
+            deadline = min(self.timeout, _STATUS_TIMEOUT_SECONDS)
             now = time.monotonic()
+            fetcher: threading.Thread | None = None
             with self._status_lock:
                 cached = self._status_cache.get(key)
                 owner = cached is None or cached.expires_at <= now
@@ -400,27 +412,98 @@ class ExperimentService(ReadService):
                         if old.expires_at <= now:
                             del self._status_cache[cached_key]
                     entry = _StatusEntry(now + _STATUS_CACHE_SECONDS)
+                    entry.deadline_at = now + deadline
                     self._status_cache[key] = entry
+                    if (
+                        key in self._status_inflight
+                        or len(self._status_inflight) >= _MAX_STATUS_FETCHES
+                    ):
+                        # The previous fetch for this key (or too many) is still
+                        # hanging: answer None for the failure TTL, start nothing.
+                        entry.expires_at = now + _FAILED_STATUS_CACHE_SECONDS
+                        entry.done.set()
+                    else:
+                        fetcher = threading.Thread(
+                            target=self._run_status_fetch,
+                            args=(key, entry),
+                            name="coolhand-experiment-status",
+                            daemon=True,
+                        )
+                        self._status_inflight[key] = fetcher
                 else:
                     entry = cast(_StatusEntry, cached)
-            if owner:
+            if fetcher is not None:
                 try:
-                    entry.value = self._fetch_status(key, entry)
+                    fetcher.start()
                 except BaseException:
-                    # Interrupted (a worker time limit, KeyboardInterrupt): cache
-                    # nothing, so the next call asks again.
-                    entry.expires_at = 0.0
+                    with self._status_lock:
+                        self._status_inflight.pop(key, None)
+                    self._finish_status(entry, None, interrupted=True)
                     raise
-                finally:
-                    entry.done.set()
-            elif not entry.done.wait(_STATUS_TIMEOUT_SECONDS + 1):
-                return None
+            try:
+                finished = entry.done.wait(
+                    max(0.0, entry.deadline_at - time.monotonic())
+                )
+            except BaseException:
+                # Interrupted (a worker time limit, KeyboardInterrupt): cache nothing,
+                # so the next call asks again.
+                if owner:
+                    entry.expires_at = 0.0
+                raise
+            if not finished:
+                self._expire_status(key, entry, deadline)
             return copy.deepcopy(entry.value)
         except Exception as error:
             logger.warning(
                 "experiment_status(%r) failed: %s", key, type(error).__name__
             )
             return None
+
+    def _finish_status(
+        self,
+        entry: _StatusEntry,
+        value: ExperimentStatusInfo | None,
+        interrupted: bool = False,
+    ) -> bool:
+        """Settle `entry` once; False if a deadline already settled it."""
+        with self._status_lock:
+            if entry.done.is_set():
+                return False
+            entry.value = value
+            if interrupted:
+                entry.expires_at = 0.0
+            entry.done.set()
+            return True
+
+    def _expire_status(self, key: str, entry: _StatusEntry, deadline: float) -> None:
+        """Give up on a fetch that overran its deadline: cache the failure briefly."""
+        with self._status_lock:
+            if entry.done.is_set():
+                return
+            entry.value = None
+            entry.expires_at = min(
+                entry.expires_at, time.monotonic() + _FAILED_STATUS_CACHE_SECONDS
+            )
+            entry.done.set()
+        logger.warning("experiment_status(%r) timed out after %gs", key, deadline)
+
+    def _run_status_fetch(self, key: str, entry: _StatusEntry) -> None:
+        """The daemon thread behind an `experiment_status` entry."""
+        value: ExperimentStatusInfo | None = None
+        interrupted = True
+        try:
+            value = self._fetch_status(key, entry)
+            interrupted = False
+        except BaseException as error:
+            logger.warning(
+                "experiment_status(%r) failed: %s", key, type(error).__name__
+            )
+        finally:
+            with self._status_lock:
+                if self._status_inflight.get(key) is threading.current_thread():
+                    del self._status_inflight[key]
+            # A fetch that finishes after its deadline is discarded.
+            self._finish_status(entry, value, interrupted)
 
     async def aexperiment_status(self, key: str) -> ExperimentStatusInfo | None:
         """Async `experiment_status`, run on a worker thread via `asyncio.to_thread`."""

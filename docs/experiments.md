@@ -167,8 +167,11 @@ if status is None or status["status"] != "running":
 started_at, evaluate_at, ended_at, revisions}`, where each revision (one per fingerprint) has its
 own `status`. It works with either key; with the ingest key the server answers only for experiments
 Squishling reported. It returns `None` for an unknown key, any error or a timeout, and never raises.
-Connecting and each read time out after 5 seconds (or `request_timeout`, if lower), so one request
-can take longer in total; callers waiting on another thread's request stop waiting after 6 seconds.
+The whole call has a total deadline of 5 seconds (or `request_timeout`, if lower), covering DNS,
+connecting and reading, so a server that answers a byte at a time cannot hold the caller longer.
+The request runs on a daemon thread; at the deadline the caller gets `None` and one warning is
+logged. A request that outlives its deadline is not repeated for that key until it ends (and at most
+16 run at once), so a hung API cannot pile up threads.
 Each answer is cached per key for 60 seconds (the server's `Cache-Control: max-age`); a 404,
 timeout or other failure for 5 seconds. Concurrent calls for one key, from any thread, share a
 request. `aexperiment_status` runs it on a worker thread for `asyncio` callers.

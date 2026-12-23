@@ -434,7 +434,7 @@ class TestExperimentEventCap:
 
 
 class TestFeedbackServiceCap:
-    def test_oversize_reply_is_not_buffered_and_logs_the_type_only(
+    def test_oversize_reply_is_not_buffered_and_is_still_a_success(
         self, small_cap, caplog
     ):
         from coolhand import feedback_service as module
@@ -457,10 +457,13 @@ class TestFeedbackServiceCap:
             with caplog.at_level(logging.WARNING):
                 result = service.create_feedback(feedback)
 
+        # The server accepted the feedback, so an oversize reply is success with no
+        # response data, never a logged failure that invites a duplicating retry.
         assert result is None
-        assert "Unexpected error submitting feedback: CoolhandAPIError" in caplog.text
-        assert "exceeded" not in caplog.text
+        assert "Unexpected error" not in caplog.text
+        assert "Failed" not in caplog.text
         assert KEY not in caplog.text
+        response.read.assert_called_once_with(101)
 
 
 class TestSubmissionWarningsCap:

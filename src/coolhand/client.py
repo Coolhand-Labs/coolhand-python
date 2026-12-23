@@ -366,6 +366,8 @@ _URL_VALUED_HEADERS = frozenset(
         "x-rewrite-url",
         "x-original-uri",
         "x-forwarded-uri",
+        "sourcemap",
+        "x-sourcemap",
     }
 )
 
@@ -382,7 +384,12 @@ def _sanitize_header_urls(name: str, value: str) -> str:
     lowered = name.lower()
     if lowered in _URL_VALUED_HEADERS:
         stripped = value.strip()
-        if stripped.startswith(("/", "?")) and not any(c.isspace() for c in stripped):
+        # A whole-value URL reference, absolute or relative (``cb?t=S``, ``../cb?t=S``).
+        if (
+            stripped
+            and "://" not in stripped
+            and not any(c.isspace() for c in stripped)
+        ):
             return _sanitize_url(stripped)
     if lowered == "link":
         value = _LINK_TARGET_RE.sub(

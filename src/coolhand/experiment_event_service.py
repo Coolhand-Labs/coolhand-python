@@ -223,7 +223,9 @@ def _redact_event(encoded: str, event: dict[str, Any]) -> str:
     changed = False
     for key, value in parsed.items():
         if key not in _STRUCTURAL_FIELDS:
-            redacted = _redact_open_ended(value)
+            # Through a one-key dict, so the field's own name is checked too: an
+            # unknown top-level `api_key` or `password` is masked like a nested one.
+            redacted = _redact_open_ended({key: value})[key]
             if redacted != value:
                 parsed[key] = redacted
                 changed = True

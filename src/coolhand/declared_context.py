@@ -199,7 +199,12 @@ def _clean_experiment(value: Any) -> dict[str, str]:
     """
     global _warned_invalid_experiment
     if isinstance(value, Mapping):
-        key, arm, fingerprint = (value.get(f) for f in ("key", "arm", "fingerprint"))
+        try:
+            key, arm, fingerprint = (
+                value.get(f) for f in ("key", "arm", "fingerprint")
+            )
+        except Exception:  # a Mapping whose lookup raises is an invalid tag
+            key = arm = fingerprint = None
         fingerprint_ok = fingerprint is None or (
             isinstance(fingerprint, str)
             and _FINGERPRINT_RE.fullmatch(fingerprint) is not None
@@ -392,8 +397,8 @@ def with_context(
     LLM call. The invalid declaration is dropped (the other kinds are still declared),
     with one warning per process and kind, and the call proceeds without it. Like an
     invalid experiment tag, an invalid `workload` or `template` clears the enclosing
-    one of its kind. A template `key` left with no workload is dropped the same way. A
-    template whose `workload` was dropped keeps its `id` but loses a `key`.
+    one of its kind. A template with a `key` and no `id` that is left with no workload
+    is dropped the same way; a template that has an `id` is kept as given.
 
     Raises:
         ValueError: For a malformed `reporter` (not a string, or blank) only, at call

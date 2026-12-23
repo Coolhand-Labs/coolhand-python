@@ -96,3 +96,99 @@ class TestCredentialMintingEndpointsAreNotCaptured:
     )
     def test_inference_still_captured(self, url):
         assert _should_capture_url(url)
+
+
+class TestReviewFollowUps:
+    """From the review of the four post-red-team fixes (#307-#310)."""
+
+    @pytest.mark.parametrize(
+        "name,value",
+        [
+            ("Location", "cb?token=SECRET"),
+            ("Location", "./cb?token=SECRET"),
+            ("Location", "../cb?token=SECRET"),
+            ("Content-Location", "a/b?token=SECRET"),
+            ("SourceMap", "/m.map?token=SECRET"),
+        ],
+    )
+    def test_relative_url_valued_headers_are_redacted(self, name, value):
+        from coolhand.client import _sanitize_headers
+
+        assert "SECRET" not in _sanitize_headers({name: value})[name]
+
+    def test_a_benign_relative_location_is_unchanged(self):
+        from coolhand.client import _sanitize_headers
+
+        assert _sanitize_headers({"Location": "../next/page?id=7"}) == {
+            "Location": "../next/page?id=7"
+        }
+
+    @pytest.mark.parametrize("field", ["api_key", "password", "client_secret"])
+    def test_a_credential_named_top_level_event_field_is_masked(self, field):
+        from coolhand.experiment_event_service import serialize_event
+
+        queued = serialize_event(
+            "experiment.exposure",
+            {
+                "type": "experiment.exposure",
+                "experiment_key": "k",
+                "arm": "a",
+                "call_id": "c",
+                "occurred_at": "2026-12-23T00:00:00Z",
+                field: "hunter2-secret-value",
+            },
+        )
+
+        assert queued is not None
+        assert "hunter2-secret-value" not in queued.encoded
+
+    def test_an_experiment_mapping_whose_lookup_raises_does_not_raise(self):
+        from collections.abc import Mapping
+
+        from coolhand import with_context
+
+        class Hostile(Mapping):
+            def __getitem__(self, key):
+                raise RuntimeError("boom")
+
+            def get(self, key, default=None):
+                raise RuntimeError("boom")
+
+            def __iter__(self):
+                return iter(())
+
+            def __len__(self):
+                return 0
+
+        with with_context(experiment=Hostile()):
+            pass
+
+    def test_an_oversize_feedback_reply_is_still_a_success(self, monkeypatch):
+        from coolhand import _read_service
+        from coolhand.feedback_service import FeedbackService
+
+        monkeypatch.setattr(_read_service, "MAX_RESPONSE_BYTES", 8, raising=False)
+        calls = []
+
+        class Resp:
+            status = 201
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self, n=-1):
+                return b"x" * 100 if n < 0 else b"x" * n
+
+        class Opener:
+            def open(self, request, timeout=None):
+                calls.append(request)
+                return Resp()
+
+        monkeypatch.setattr("coolhand.feedback_service._opener", Opener())
+        service = FeedbackService(api_key="k", silent=True)
+
+        assert service.create_feedback({"llm_request_log_id": 1}) is None
+        assert len(calls) == 1

@@ -25,6 +25,7 @@ from ._config import (
     _resolve_max_queued_bytes,
     _resolve_request_timeout,
 )
+from ._read_service import _read_capped
 from .experiment_event_service import (
     MAX_QUEUED_EVENTS,
     PendingEvents,
@@ -340,12 +341,76 @@ def _is_sensitive_header(name: str) -> bool:
     )
 
 
+# A header value longer than this is not scanned for URLs (servers cap a header line
+# well below it). One that still looks like it holds a URL is masked whole rather than
+# forwarded unchecked.
+_MAX_HEADER_URL_SCAN_CHARS = 16384
+# An absolute URL inside a header value: ends at whitespace, ``<``, ``>`` or ``"`` (so
+# ``Link: <url>; rel="next"`` and quoted values work), and at a ``,`` that begins the
+# next URL of a list. Every character is matched by exactly one alternative, so
+# scanning is linear.
+_HEADER_URL_RE = re.compile(
+    r"(?:https?|wss?)://(?:[^\s<>\",]|,(?!(?:https?|wss?)://))*", re.IGNORECASE
+)
+# ``<target>`` entries of a ``Link`` header, which are often relative references.
+_LINK_TARGET_RE = re.compile(r"<([^<>\s]*)>")
+# Headers whose whole value is a URL reference, absolute or relative
+# (``Location: /cb?token=S``).
+_URL_VALUED_HEADERS = frozenset(
+    {
+        "location",
+        "content-location",
+        "referer",
+        "referrer",
+        "x-original-url",
+        "x-rewrite-url",
+        "x-original-uri",
+        "x-forwarded-uri",
+    }
+)
+
+
+def _sanitize_header_urls(name: str, value: str) -> str:
+    """Pass every URL in a non-credential header's value through `_sanitize_url`.
+
+    Anything that is not a URL (or a URL with nothing to redact) is returned byte for
+    byte. Covers ``Location``, ``Link: <url>; rel="next"``, ``Referer``, ``Forwarded``
+    and URLs embedded in free text or comma-separated lists.
+    """
+    if len(value) > _MAX_HEADER_URL_SCAN_CHARS:
+        return _REDACTED if "://" in value else value
+    lowered = name.lower()
+    if lowered in _URL_VALUED_HEADERS:
+        stripped = value.strip()
+        if stripped.startswith(("/", "?")) and not any(c.isspace() for c in stripped):
+            return _sanitize_url(stripped)
+    if lowered == "link":
+        value = _LINK_TARGET_RE.sub(
+            lambda m: f"<{_sanitize_url(m.group(1))}>" if m.group(1) else m.group(0),
+            value,
+        )
+    if "://" in value:
+        value = _HEADER_URL_RE.sub(lambda m: _sanitize_url(m.group(0)), value)
+    return value
+
+
 def _sanitize_headers(headers: dict[str, str]) -> dict[str, str]:
-    """Sanitize sensitive headers."""
+    """Sanitize sensitive headers.
+
+    A header whose *name* is a credential is masked. Any other header whose *value*
+    carries a URL has that URL's credentials (userinfo, fragment, sensitive query
+    parameters) redacted the way `_sanitize_url` does for the request URL.
+    """
     result = {}
     for key, value in headers.items():
         if _is_sensitive_header(key):
             result[key] = _mask_value(str(value))
+        elif isinstance(value, str):
+            try:
+                result[key] = _sanitize_header_urls(key, value)
+            except Exception:
+                # Fail closed, like the name-based branch.
+                result[key] = _mask_value(value)
         else:
             result[key] = value
     return result
@@ -702,7 +767,9 @@ def _to_iso8601(timestamp: float) -> str:
 def _log_response_warnings(resp: Any) -> None:
     """Log any `warnings` the server attached to an accepted log. Never raises."""
     try:
-        warnings = json.loads(resp.read()).get("warnings")
+        warnings = json.loads(_read_capped(resp, "Submission", 1024 * 1024)).get(
+            "warnings"
+        )
         if isinstance(warnings, list):
             for warning in warnings:
                 # %r: a newline in server text must not forge extra log lines.

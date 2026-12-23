@@ -25,8 +25,8 @@ class FakeResponse:
         for key, value in (headers or {}).items():
             self.headers[key] = value
 
-    def read(self):
-        return self._body
+    def read(self, amt=None):
+        return self._body[:amt]
 
     def __enter__(self):
         return self
@@ -65,7 +65,7 @@ def build_service(service_class, body=None, headers=None, error=None, **config):
 def http_error(url, status, body):
     """Build an HTTPError whose body reads back, the way a real one does."""
     error = HTTPError(url=url, code=status, msg="error", hdrs=Message(), fp=None)
-    error.read = lambda: body.encode("utf-8")
+    error.read = lambda amt=None: body.encode("utf-8")[:amt]
     return error
 
 

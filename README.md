@@ -360,6 +360,8 @@ ch.experiments.expose(exposure_event)              # queued and batched, never r
 status = ch.experiment_status('checkout-copy')     # None on any error
 ```
 
+`get_experiment(...)['result']` is the last nightly evaluation: each arm's score on each metric, with its z, confidence and probability of being best (`{}` until the first evaluation has run). Fields the server adds later are returned unchanged.
+
 The reads and writes raise `CoolhandAPIError`; the experiment event service (`ch.experiments`) and `experiment_status` never raise. Tag captured calls with an arm via `with_context(experiment={"key": ..., "arm": ...})`. See [Experiments](./docs/experiments.md).
 
 ## Linking Feedback to an Optimization

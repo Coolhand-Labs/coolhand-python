@@ -1,5 +1,6 @@
 """Tests for ExperimentService: the private-key endpoints and `experiment_status`."""
 
+import copy
 import json
 import os
 import threading
@@ -95,6 +96,79 @@ STATUS = {
     "ended_at": None,
     "revisions": [REVISION],
 }
+
+
+BASE_SCORE_FIELDS = ["n", "value", "delta", "z", "confidence", "p_winner", "note"]
+
+
+def rate(n, conversions, value, **rest):
+    score = dict.fromkeys(BASE_SCORE_FIELDS)
+    return {**score, "n": n, "conversions": conversions, "value": value, **rest}
+
+
+def average(n, mean, stddev, **rest):
+    score = dict.fromkeys(BASE_SCORE_FIELDS)
+    return {**score, "n": n, "mean": mean, "stddev": stddev, "value": mean, **rest}
+
+
+# What the server's Evaluator returns for a two-arm test (the definition's example).
+EVALUATED = {
+    "window": {"from": "2026-12-04T14:02:30Z", "to": "2026-12-09T14:02:31Z"},
+    "metrics": {
+        "correctness_pass_rate": {
+            "champion": rate(400, 352, 0.88, p_winner=0.7879),
+            "challenger": rate(
+                380, 327, 0.860526, z=-0.81, delta=-0.019474, p_winner=0.2121
+            ),
+        },
+        "feedback": {
+            "champion": rate(120, 96, 0.8, p_winner=0.6935),
+            "challenger": rate(
+                110, 85, 0.772727, z=-0.505, delta=-0.027273, p_winner=0.3065
+            ),
+        },
+        "failures": {
+            "champion": rate(400, 6, 0.015, p_winner=0.419),
+            "challenger": rate(
+                380, 5, 0.013158, z=-0.218, delta=-0.001842, p_winner=0.581
+            ),
+        },
+        "correctness_score": {
+            "champion": average(400, 4.4, 0.7, p_winner=0.9676),
+            "challenger": average(
+                380, 4.3, 0.8, z=-1.854, delta=-0.1, p_winner=0.0324, confidence=0.9
+            ),
+        },
+        "cost": {
+            "champion": average(394, 0.0042, 0.0011, p_winner=0.0),
+            "challenger": average(
+                375,
+                0.0009,
+                0.0003,
+                z=-57.35,
+                delta=-0.0033,
+                p_winner=1.0,
+                confidence=0.99,
+            ),
+        },
+        "latency": {
+            "champion": average(394, 1850.0, 420.0, p_winner=0.0),
+            "challenger": average(
+                375,
+                910.0,
+                260.0,
+                z=-37.511,
+                delta=-940.0,
+                p_winner=1.0,
+                confidence=0.99,
+            ),
+        },
+    },
+}
+
+
+def detail(**overrides):
+    return {**copy.deepcopy(DETAIL), **overrides}
 
 
 def build_service(body=None, headers=None, error=None, status=200, **config):
@@ -243,6 +317,107 @@ class TestGetExperiment:
         with pytest.raises(CoolhandAPIError) as excinfo:
             service.get_experiment("nope")
         assert excinfo.value.status == 404
+
+
+class TestExperimentResult:
+    """The statistical guide: `result` on the detail, passed through unchanged."""
+
+    def test_returns_the_evaluation_with_each_metric_scored_per_arm(self):
+        body = detail(
+            result=EVALUATED,
+            evaluated_at="2026-12-09T14:02:31Z",
+            verdict="equivalent",
+        )
+        service = build_service(body)
+
+        experiment = service.get_experiment("exp1")
+
+        assert experiment == body
+        result = experiment["result"]
+        assert result["window"] == {
+            "from": "2026-12-04T14:02:30Z",
+            "to": "2026-12-09T14:02:31Z",
+        }
+        metrics = result["metrics"]
+        assert sorted(metrics) == [
+            "correctness_pass_rate",
+            "correctness_score",
+            "cost",
+            "failures",
+            "feedback",
+            "latency",
+        ]
+        for name in ("correctness_pass_rate", "feedback", "failures"):
+            for score in metrics[name].values():
+                assert sorted(score) == sorted([*BASE_SCORE_FIELDS, "conversions"])
+        for name in ("correctness_score", "cost", "latency"):
+            for score in metrics[name].values():
+                assert sorted(score) == sorted([*BASE_SCORE_FIELDS, "mean", "stddev"])
+        assert metrics["correctness_pass_rate"]["champion"]["conversions"] == 352
+        assert metrics["cost"]["challenger"]["mean"] == 0.0009
+        assert metrics["cost"]["challenger"]["confidence"] == 0.99
+        assert metrics["cost"]["champion"]["delta"] is None
+
+    def test_returns_an_empty_result_for_an_experiment_not_evaluated_yet(self):
+        service = build_service(detail(result={}))
+
+        result = service.get_experiment("exp1")["result"]
+
+        assert result == {}
+        assert "metrics" not in result
+        assert "window" not in result
+
+    def test_returns_revisions(self):
+        revision = {
+            "fingerprint": "3f9a1c2b4d5e",
+            "status": "running",
+            "traffic_percent": 20,
+            "registered_at": "2026-12-01T09:14:02Z",
+            "ended_at": None,
+        }
+        service = build_service(detail(revisions=[revision]))
+
+        assert service.get_experiment("exp1")["revisions"] == [revision]
+
+    def test_keeps_fields_the_definition_does_not_declare_at_every_level(self):
+        evaluated = copy.deepcopy(EVALUATED)
+        evaluated["checks"] = [{"name": "sample_ratio", "ok": True}]
+        evaluated["metrics"]["cost"]["champion"]["interval"] = [0.0041, 0.0043]
+        evaluated["metrics"]["agreement_rate"] = {
+            "challenger": {"n": 12, "value": 0.75}
+        }
+        body = detail(assessment={"opinion": "keep_running"}, result=evaluated)
+        service = build_service(body)
+
+        experiment = service.get_experiment("exp1")
+
+        assert experiment == body
+        assert experiment["assessment"] == {"opinion": "keep_running"}
+        result = experiment["result"]
+        assert result["checks"] == [{"name": "sample_ratio", "ok": True}]
+        assert result["metrics"]["cost"]["champion"]["interval"] == [0.0041, 0.0043]
+        assert result["metrics"]["agreement_rate"]["challenger"]["value"] == 0.75
+
+    def test_does_not_reject_enum_values_it_does_not_know(self):
+        body = detail(kind=None, primary_metric="agreement_rate", verdict="promote")
+        service = build_service(body)
+
+        assert service.get_experiment("exp1") == body
+
+    def test_the_evaluation_is_also_on_the_by_key_read(self):
+        body = detail(result=EVALUATED)
+        service = build_service(body)
+
+        assert service.get_experiment_by_key("k")["result"] == EVALUATED
+
+    def test_encodes_the_id_as_one_path_segment(self):
+        service = build_service(detail())
+
+        service.get_experiment("a/b?c")
+
+        assert service._opener.request.full_url == (
+            f"{BASE_URL}/api/v2/experiments/a%2Fb%3Fc"
+        )
 
 
 class TestGetExperimentByKey:

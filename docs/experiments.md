@@ -77,6 +77,39 @@ the arm's successful calls that carry the value, `None` when there are no succes
 returned as they are. To list the logs behind an arm, pass its `declared["experiment"]` values to
 `search_logs(experiment_key=..., experiment_arm=...)`.
 
+### Reading an evaluation
+
+`result` on the detail is `{}` until the first nightly evaluation has run. After that it has
+the `window` of traffic it scored and, in `metrics`, every metric as a dict of arm key to that
+arm's score:
+
+```python
+from typing import cast
+
+from coolhand import ExperimentArmScore
+
+result = ch.get_experiment(experiment_id)["result"]
+metrics = cast(dict[str, dict[str, ExperimentArmScore]], result.get("metrics", {}))
+for metric, arms in metrics.items():
+    for arm, score in arms.items():
+        print(metric, arm, score["value"], score["delta"], score["confidence"],
+              score["p_winner"], score["note"])
+```
+
+Every score has `n`, `value`, `delta` (against the champion), `z`, `confidence` (`0.9`,
+`0.95`, `0.99` or `None`), `p_winner` (the probability the arm is best) and `note` (why a
+difference wasn't tested: `needs_participants`, `needs_conversions` or `no_variance`). Rate
+metrics (`correctness_pass_rate`, `feedback`, `failures`) add `conversions`; average metrics
+(`correctness_score`, `cost`, `latency`) add `mean` and `stddev`. The types are
+`ExperimentResult`, `ExperimentResultMetrics`, `ExperimentArmScore`, `ExperimentRateScore` and
+`ExperimentAverageScore`.
+
+The reads return the parsed response unchanged, so fields the server adds later, on the
+experiment, in `result` or in a score, reach you without an SDK update. Enum-valued fields
+(`ExperimentStatus`, `ExperimentKind`, `ExperimentVerdict` and the like) are typed with the
+values the API documents today but are not checked at runtime: a new `kind`, metric or
+`verdict` comes through as a plain string.
+
 ## The experiment event service (ingest key)
 
 `ch.experiments`, the experiment event service (not `ExperimentService`, which holds the

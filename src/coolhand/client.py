@@ -332,14 +332,19 @@ def _is_sensitive_query_param(name: str) -> bool:
     )
 
 
+def _is_sensitive_header(name: str) -> bool:
+    """Whether a header name looks like it carries a credential."""
+    lowered = name.lower()
+    return any(s in lowered for s in SENSITIVE_HEADERS) or bool(
+        _SENSITIVE_HEADER_RE.search(lowered)
+    )
+
+
 def _sanitize_headers(headers: dict[str, str]) -> dict[str, str]:
     """Sanitize sensitive headers."""
     result = {}
     for key, value in headers.items():
-        lowered = key.lower()
-        if any(s in lowered for s in SENSITIVE_HEADERS) or _SENSITIVE_HEADER_RE.search(
-            lowered
-        ):
+        if _is_sensitive_header(key):
             result[key] = _mask_value(str(value))
         else:
             result[key] = value
@@ -627,19 +632,24 @@ def _mask_error_pair(match: "re.Match[str]") -> str:
     return f"{name}{match.group('quote1')}{match.group('sep')}[REDACTED]"
 
 
+def _scrub_secrets(text: str) -> str:
+    """Mask the credentials in free text: URLs lose query secrets and userinfo,
+    bearer tokens, ``sk-`` style keys and credential-named pairs are masked. Never
+    truncates; a failure propagates, so the caller decides how to fail closed."""
+    text = _ERROR_URL_RE.sub(lambda m: _sanitize_url(m.group(0)), text)
+    text = _ERROR_BEARER_RE.sub(lambda m: f"{m.group(1)} [REDACTED]", text)
+    text = _ERROR_KEY_RE.sub("[REDACTED]", text)
+    text = _ERROR_ILLEGAL_HEADER_RE.sub(r"\1[REDACTED]", text)
+    return _ERROR_PAIR_RE.sub(_mask_error_pair, text)
+
+
 def _sanitize_error(error: str) -> str:
     """Make an exception message safe to forward: URLs lose query secrets and
     userinfo (``requests`` embeds the full URL in its errors), bearer tokens,
     ``sk-`` style keys and credential-named pairs are masked, and the text is
     truncated. Fails closed to a fixed string."""
     try:
-        text = str(error)[:_MAX_ERROR_SCAN_CHARS]
-        text = _ERROR_URL_RE.sub(lambda m: _sanitize_url(m.group(0)), text)
-        text = _ERROR_BEARER_RE.sub(lambda m: f"{m.group(1)} [REDACTED]", text)
-        text = _ERROR_KEY_RE.sub("[REDACTED]", text)
-        text = _ERROR_ILLEGAL_HEADER_RE.sub(r"\1[REDACTED]", text)
-        text = _ERROR_PAIR_RE.sub(_mask_error_pair, text)
-        return text[:_MAX_ERROR_CHARS]
+        return _scrub_secrets(str(error)[:_MAX_ERROR_SCAN_CHARS])[:_MAX_ERROR_CHARS]
     except Exception:
         return "[REDACTED: error could not be sanitized]"
 

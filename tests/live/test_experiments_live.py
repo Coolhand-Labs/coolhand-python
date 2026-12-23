@@ -8,11 +8,13 @@ register, update) also need `COOLHAND_LIVE_API_KEY` and are skipped without it. 
 experiment reported here uses a fresh key, so re-runs never collide.
 """
 
+import json
 import logging
 import os
 import secrets
 import time
 from datetime import datetime, timedelta, timezone
+from urllib.request import Request, urlopen
 
 import pytest
 
@@ -93,6 +95,17 @@ def live_experiment_service(api_key: str = LIVE_INGEST_KEY) -> ExperimentService
         silent=True,
         request_timeout=LIVE_TIMEOUT_SECONDS,
     )
+
+
+def raw_get(path: str) -> dict:
+    """The server's body for `path`, parsed with no SDK in between."""
+    request = Request(
+        f"{LIVE_BASE_URL}{path}",
+        headers={"Accept": "application/json", "X-API-Key": LIVE_API_KEY},
+    )
+    with urlopen(request, timeout=LIVE_TIMEOUT_SECONDS) as response:
+        assert response.status == 200
+        return json.loads(response.read().decode("utf-8"))
 
 
 def deliver(client: CoolhandClient) -> None:
@@ -238,6 +251,17 @@ class TestAuthenticationLive:
         service = live_experiment_service(INVALID_KEY)
         assert service.experiment_status("anything") is None
 
+    def test_an_invalid_key_is_a_401_on_the_private_reads(self):
+        service = live_experiment_service(INVALID_KEY)
+
+        with pytest.raises(CoolhandAPIError) as list_error:
+            service.list_experiments()
+        with pytest.raises(CoolhandAPIError) as show_error:
+            service.get_experiment("anything")
+
+        assert list_error.value.status == 401
+        assert show_error.value.status == 401
+
 
 @pytest.mark.skipif(
     not LIVE_API_KEY, reason="COOLHAND_LIVE_API_KEY (a private key) is not set"
@@ -288,6 +312,43 @@ class TestPrivateKeyLive:
                         assert stat[field] is None or isinstance(
                             stat[field], (int, float)
                         )
+
+    def test_the_detail_is_the_server_body_unchanged_with_its_evaluation(self):
+        service = live_experiment_service(LIVE_API_KEY)
+        listed = service.list_experiments(per=1)["experiments"]
+        if not listed:
+            pytest.fail("The live client has no experiments to read.")
+        summary = listed[0]
+        path = f"/api/v2/experiments/{summary['id']}"
+
+        experiment = service.get_experiment(summary["id"])
+        raw = raw_get(path)
+        # `live.as_of` moves and a nightly evaluation can land between the two reads.
+        if raw != experiment:
+            experiment = service.get_experiment(summary["id"])
+            raw = raw_get(path)
+
+        assert "result" not in summary
+        assert experiment["id"] == summary["id"]
+        assert isinstance(experiment["revisions"], list)
+        result = experiment["result"]
+        assert isinstance(result, dict)
+        assert result == raw["result"]
+        # `{}` until the first evaluation; after it, a window and per-arm scores.
+        if result:
+            assert set(result["window"]) >= {"from", "to"}
+            for scores in result["metrics"].values():
+                for score in scores.values():
+                    assert isinstance(score["n"], int)
+                    for field in ("value", "delta", "z", "confidence", "p_winner"):
+                        assert score[field] is None or isinstance(
+                            score[field], (int, float)
+                        )
+
+    def test_an_unknown_id_is_a_404(self):
+        with pytest.raises(CoolhandAPIError) as excinfo:
+            live_experiment_service(LIVE_API_KEY).get_experiment("nosuchexperiment")
+        assert excinfo.value.status == 404
 
     def test_an_unknown_status_filter_is_a_422(self):
         with pytest.raises(CoolhandAPIError) as excinfo:

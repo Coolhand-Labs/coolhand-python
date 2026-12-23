@@ -868,13 +868,72 @@ class ExperimentRevision(TypedDict):
     ended_at: str | None
 
 
+class ExperimentArmScore(TypedDict):
+    """One arm's score on one metric."""
+
+    n: int  # Requests (or votes, or evals) the arm was scored on
+    value: float | None  # The arm's rate or mean; None when `n` is 0
+    delta: float | None  # `value` minus the champion's; None for the champion
+    z: float | None  # z-score against the champion; None for the champion or untested
+    # The highest confidence level `z` reaches: 0.9, 0.95, 0.99, or None. A float
+    # because `Literal` cannot hold floats.
+    confidence: float | None
+    # Probability this arm is best; None until every arm has data.
+    p_winner: float | None
+    # Why the difference wasn't tested: "needs_participants", "needs_conversions" or
+    # "no_variance".
+    note: str | None
+
+
+class ExperimentRateScore(ExperimentArmScore):
+    """A score on a rate metric (`correctness_pass_rate`, `feedback`, `failures`)."""
+
+    conversions: int  # How many of `n` counted
+
+
+class ExperimentAverageScore(ExperimentArmScore):
+    """A score on an average metric (`correctness_score`, `cost`, `latency`)."""
+
+    mean: float | None
+    stddev: float | None  # Sample standard deviation
+
+
+class ExperimentResultMetrics(TypedDict):
+    """Every metric of an evaluation, each a map of arm key to that arm's score.
+
+    Metrics the server adds later are present at runtime but untyped.
+    """
+
+    correctness_pass_rate: dict[str, ExperimentRateScore]  # Higher is better
+    feedback: dict[str, ExperimentRateScore]  # Share of positive feedback
+    failures: dict[str, ExperimentRateScore]  # Lower is better
+    correctness_score: dict[str, ExperimentAverageScore]  # Higher is better
+    cost: dict[str, ExperimentAverageScore]  # Per request, lower is better
+    latency: dict[str, ExperimentAverageScore]  # Milliseconds, lower is better
+
+
+# Functional syntax because `from` is a keyword.
+ExperimentResultWindow = TypedDict("ExperimentResultWindow", {"from": str, "to": str})
+
+
+class ExperimentResult(TypedDict, total=False):
+    """An experiment's last evaluation.
+
+    `{}` until the first evaluation has run; after it, both `window` (the traffic it
+    scored) and `metrics` are present. The body is returned as is, so keys the server
+    adds later are in the dict even though they are not declared here.
+    """
+
+    window: ExperimentResultWindow
+    metrics: ExperimentResultMetrics
+
+
 class ExperimentDetail(_ExperimentFields):
     """One experiment with its last evaluation and each arm's `live` traffic."""
 
     arms: list[ExperimentDetailArm]
 
-    # Free-form on the wire: the evaluation `window` and per-metric `metrics`.
-    result: dict[str, Any]
+    result: ExperimentResult
     revisions: list[ExperimentRevision]  # Oldest first; empty unless Squishling's
 
 

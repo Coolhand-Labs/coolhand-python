@@ -22,10 +22,9 @@ from ._config import (
     _resolve_request_timeout,
 )
 from ._read_service import (
-    _MAX_ERROR_BODY_CHARS,
     CoolhandAPIError,
     _error_body,
-    _mask_key,
+    _masked_snippet,
 )
 from .types import BulkLinkFeedbackResult, Config, OptimizationFeedbackLink
 from .version import __version__
@@ -144,7 +143,7 @@ class FeedbackLinkService:
         if not all(isinstance(link.get(key), str) and link[key] for key in _LINK_KEYS):
             raise CoolhandAPIError(
                 "Feedback link response is missing or has malformed fields: "
-                f"{str(link)[:_MAX_ERROR_BODY_CHARS]}"
+                f"{_masked_snippet(str(link), self.api_key)}"
             )
         self._log(f"Linked feedback {feedback_id} to optimization {optimization_id}")
         return cast(OptimizationFeedbackLink, link)
@@ -219,7 +218,7 @@ class FeedbackLinkService:
             ):
                 raise CoolhandAPIError(
                     "Bulk feedback link response is missing or has malformed "
-                    f"fields: {str(result)[:_MAX_ERROR_BODY_CHARS]}"
+                    f"fields: {_masked_snippet(str(result), self.api_key)}"
                 )
             for key, count in zip(_BULK_COUNT_KEYS, counts, strict=True):
                 total[key] += count  # type: ignore[literal-required]
@@ -284,12 +283,12 @@ class FeedbackLinkService:
         except (ValueError, RecursionError) as error:
             raise CoolhandAPIError(
                 "Feedback link response was not valid JSON: "
-                f"{_mask_key(raw[:_MAX_ERROR_BODY_CHARS], self.api_key)}"
+                f"{_masked_snippet(raw, self.api_key)}"
             ) from error
         if not isinstance(body, dict):
             raise CoolhandAPIError(
                 "Feedback link response was not a JSON object: "
-                f"{_mask_key(str(body)[:_MAX_ERROR_BODY_CHARS], self.api_key)}"
+                f"{_masked_snippet(str(body), self.api_key)}"
             )
         return body
 

@@ -312,7 +312,15 @@ _SENSITIVE_QUERY_NORMALIZED = frozenset(
 
 
 def _is_sensitive_query_param(name: str) -> bool:
-    """Whether a query parameter name looks like it holds a credential."""
+    """Whether a query parameter name looks like it holds a credential.
+
+    A bracketed name (``key[]``, ``q[key]``, ``auth%5Bkey%5D``) is sensitive when any
+    of its parts is, since Rails- and PHP-style servers read ``auth[key]`` as ``key``.
+    """
+    if "[" in name or "%5b" in name.lower():
+        parts = [p for p in re.split(r"\[|\]", unquote_plus(name)) if p]
+        if len(parts) > 1 or (parts and parts[0] != name):
+            return any(_is_sensitive_query_param(p) for p in parts)
     lowered = name.lower()
     if lowered in SENSITIVE_QUERY_PARAMS:
         return True
@@ -593,9 +601,10 @@ _ERROR_BEARER_RE = re.compile(
 )
 _ERROR_KEY_RE = re.compile(r"\b(?:sk|pk|rk)-[A-Za-z0-9_-]{8,}")
 # h11 / httpx report a header value with illegal characters (typically a key with a
-# trailing newline) as ``Illegal header value b'<value>'``, echoing the credential.
+# trailing newline) as ``Illegal header value b'<value>'``, and http.client / urllib3
+# (so ``requests``) as ``Invalid header value b'<value>'``, echoing the credential.
 _ERROR_ILLEGAL_HEADER_RE = re.compile(
-    r"""(Illegal header value\s+)b?(?:"[^"]*"|'[^']*')""", re.IGNORECASE
+    r"""((?:Illegal|Invalid) header value\s+)b?(?:"[^"]*"|'[^']*')""", re.IGNORECASE
 )
 # ``name=value``, ``name: value``, ``"name": "value"`` and ``name='value'`` for a
 # credential-looking name. The name part is length-bounded to keep matching linear.

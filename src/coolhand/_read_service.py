@@ -202,13 +202,19 @@ def _mask_key(text: str, api_key: str) -> str:
     return text
 
 
+def _masked_snippet(text: str, api_key: str) -> str:
+    """Mask the key, *then* cut to the message limit. Cutting first can leave only a
+    prefix of a key that straddles the limit, which the mask would no longer match."""
+    return _mask_key(text, api_key)[:_MAX_ERROR_BODY_CHARS]
+
+
 def _error_body(error: HTTPError, api_key: str = "") -> str:
     """Read an error response body for the message, tolerating an unreadable one."""
     try:
-        text = error.read().decode("utf-8", errors="replace")[:_MAX_ERROR_BODY_CHARS]
+        text = error.read().decode("utf-8", errors="replace")
     except Exception:
         return ""
-    return _mask_key(text, api_key)
+    return _masked_snippet(text, api_key)
 
 
 def _by_key_url(base_url: str, endpoint: str, key: str, label: str) -> str:
@@ -282,14 +288,14 @@ def _send_json(
     try:
         body = json.loads(raw)
     except (ValueError, RecursionError) as error:
-        snippet = _mask_key(raw[:_MAX_ERROR_BODY_CHARS], api_key)
+        snippet = _masked_snippet(raw, api_key)
         raise CoolhandAPIError(
             f"{label} response was not valid JSON: {snippet}",
             status=status,
         ) from error
     if not isinstance(body, dict):
         raise CoolhandAPIError(
-            f"{label} response was not a JSON object: {raw[:_MAX_ERROR_BODY_CHARS]}",
+            f"{label} response was not a JSON object: {_masked_snippet(raw, api_key)}",
             status=status,
         )
     return status, body
@@ -408,7 +414,7 @@ class ReadService:
         except (ValueError, RecursionError) as error:
             raise CoolhandAPIError(
                 f"{self._resource_label} response was not valid JSON: "
-                f"{_mask_key(raw[:_MAX_ERROR_BODY_CHARS], self.api_key)}"
+                f"{_masked_snippet(raw, self.api_key)}"
             ) from error
 
     def _get_json_array(self, url: str, what: str) -> tuple[list[Any], Message]:
@@ -417,7 +423,7 @@ class ReadService:
         if not isinstance(body, list):
             raise CoolhandAPIError(
                 f"{what} response was not a JSON array: "
-                f"{_mask_key(str(body)[:_MAX_ERROR_BODY_CHARS], self.api_key)}"
+                f"{_masked_snippet(str(body), self.api_key)}"
             )
         return body, headers
 
@@ -429,7 +435,7 @@ class ReadService:
         if not isinstance(body, dict):
             raise CoolhandAPIError(
                 f"{what} response was not a JSON object: "
-                f"{_mask_key(str(body)[:_MAX_ERROR_BODY_CHARS], self.api_key)}"
+                f"{_masked_snippet(str(body), self.api_key)}"
             )
         return body, headers
 

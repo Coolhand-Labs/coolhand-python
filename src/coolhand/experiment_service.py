@@ -443,7 +443,7 @@ class ExperimentService(ReadService):
             status = None
             # A 404 is the normal answer for an experiment the server doesn't know yet.
             if getattr(error, "status", None) != 404:
-                logger.warning("experiment_status(%r) failed: %s", key, error)
+                logger.warning("experiment_status(%r) failed: %r", key, str(error))
         if status is None:
             entry.expires_at = min(
                 entry.expires_at, time.monotonic() + _FAILED_STATUS_CACHE_SECONDS

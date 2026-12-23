@@ -238,15 +238,20 @@ def _is_retryable(error: Exception) -> bool:
     return not isinstance(error, ValueError)
 
 
+def _one_line(text: str) -> str:
+    """Escape line breaks so server-controlled text cannot forge extra log lines."""
+    return text.replace("\r", "\\r").replace("\n", "\\n")
+
+
 def _describe(error: Exception, api_key: str) -> str:
     if isinstance(error, HTTPError):
-        return f"({error.code}) {_error_body(error, api_key)}"
+        return f"({error.code}) {_one_line(_error_body(error, api_key))}"
     if isinstance(error, URLError):
-        return _mask_key(str(error.reason), api_key)
+        return _one_line(_mask_key(str(error.reason), api_key))
     if isinstance(error, ValueError):
         # Type only: the message of a malformed-header ValueError embeds the key.
         return type(error).__name__
-    return _mask_key(str(error) or type(error).__name__, api_key)
+    return _one_line(_mask_key(str(error) or type(error).__name__, api_key))
 
 
 def _post(

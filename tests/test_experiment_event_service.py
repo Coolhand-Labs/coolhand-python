@@ -15,6 +15,7 @@ from coolhand import Coolhand, CoolhandClient
 from coolhand import experiment_event_service as module
 from coolhand.experiment_event_service import (
     MAX_BATCH_BYTES,
+    MAX_EVENT_BYTES,
     MAX_EVENTS_PER_BATCH,
     MAX_REGISTRATIONS_AND_ENDINGS_PER_BATCH,
     ExperimentEventService,
@@ -70,6 +71,18 @@ def ended(**overrides):
 
 def queued(capped=False, size=10, name="e"):
     return QueuedEvent(encoded=json.dumps({"name": name}), size=size, capped=capped)
+
+
+def padded_exposure(size, pad="a", call_id="call-1"):
+    """An exposure whose `facts.pad` repeats `pad` to make its serialized size `size`.
+
+    `pad` must serialize to a fixed width that divides the padding needed.
+    """
+    width = len(json.dumps(pad)) - 2
+    base = serialize_event("experiment.exposure", exposure(call_id, facts={"pad": ""}))
+    count, remainder = divmod(size - base.size, width)
+    assert remainder == 0
+    return exposure(call_id, facts={"pad": pad * count})
 
 
 def name_of(event):
@@ -156,9 +169,133 @@ class TestSerializeEvent:
         assert "Dropped a experiment.exposure event" in caplog.text
 
     def test_event_over_the_request_limit_is_dropped(self, caplog):
-        event = exposure(facts={"x": "a" * MAX_BATCH_BYTES})
+        # Control characters, which the server strips, so only the 10MB limit applies.
+        event = exposure(facts={"x": "\x00" * (MAX_BATCH_BYTES // 6)})
         assert serialize_event("experiment.exposure", event) is None
         assert "10MB" in caplog.text
+        assert "128KB" not in caplog.text
+
+    def test_event_at_the_per_event_limit_is_queued(self, caplog):
+        event = padded_exposure(MAX_EVENT_BYTES)
+        assert serialize_event("experiment.exposure", event).size == MAX_EVENT_BYTES
+        assert caplog.records == []
+
+    def test_event_one_byte_over_the_per_event_limit_is_dropped(self, caplog):
+        event = padded_exposure(MAX_EVENT_BYTES + 1, call_id="call-pub-key")
+        with caplog.at_level(logging.WARNING):
+            assert (
+                serialize_event("experiment.exposure", event, api_key="pub-key") is None
+            )
+        assert caplog.messages == [
+            f"Dropped experiment.exposure for {KEY!r} (call_id 'call-[REDACTED]'): "
+            "larger than the server's 128KB per-event limit"
+        ]
+
+    @pytest.mark.parametrize(
+        "pad,server_width",
+        [
+            ("\x00", 0),  # control characters are stripped before measuring
+            ("\x0c", 0),
+            ("\u00e9", 2),  # non-ASCII is measured raw, not as a \u escape
+            ("\u4e2d", 3),
+            ("\U0001f600", 4),
+            ("\ud800", 0),  # a lone surrogate has no UTF-8 form
+        ],
+    )
+    def test_the_limit_is_measured_as_the_server_measures(self, pad, server_width):
+        # Over the limit as sent, under it as the server measures, so it is kept.
+        count = MAX_EVENT_BYTES // max(server_width, 1) - 1000
+        base = serialize_event("experiment.exposure", exposure(facts={"pad": ""}))
+        result = serialize_event(
+            "experiment.exposure", exposure(facts={"pad": pad * count})
+        )
+        assert result.size > MAX_EVENT_BYTES
+        assert module._server_event_bytes(result.encoded) == (
+            base.size + count * server_width
+        )
+
+    def test_nulls_in_arrays_are_not_counted(self):
+        # Rails drops them when it parses the request.
+        nulls = [None] * (MAX_EVENT_BYTES // 5)
+        base = serialize_event("experiment.exposure", exposure(facts={"x": []}))
+        result = serialize_event("experiment.exposure", exposure(facts={"x": nulls}))
+        assert result.size > MAX_EVENT_BYTES
+        assert module._server_event_bytes(result.encoded) == base.size
+
+    def test_control_characters_in_keys_are_not_counted(self):
+        base = serialize_event("experiment.exposure", exposure(facts={"k": 1}))
+        key = "k" + "\x00" * 30_000
+        result = serialize_event("experiment.exposure", exposure(facts={key: 1}))
+        assert result.size > MAX_EVENT_BYTES
+        assert module._server_event_bytes(result.encoded) == base.size
+
+    def test_keys_that_stripping_merges_are_counted_once(self):
+        base = serialize_event("experiment.exposure", exposure(facts={"k": 2}))
+        facts = {"k": 1, "k" + "\x00" * 30_000: 2}
+        result = serialize_event("experiment.exposure", exposure(facts=facts))
+        assert module._server_event_bytes(result.encoded) == base.size
+
+    @pytest.mark.parametrize(
+        "facts",
+        [{"x": [1e15] * 7000}, {f"k{i}": -1e15 for i in range(7000)}],
+        ids=["in a list", "negative, as dict values"],
+    )
+    def test_floats_are_not_counted_longer_than_rails_writes_them(self, facts):
+        # Rails writes 1e15 as `1e+15`, Python as `1000000000000000.0`.
+        event = exposure(facts=facts)
+        result = serialize_event("experiment.exposure", event)
+        assert result is not None
+        assert result.size > MAX_EVENT_BYTES
+
+    @pytest.mark.parametrize(
+        "text,width",
+        [
+            ("1000000000000000.0", 1),
+            ("1.234e+15", 4),
+            ("-0.5", 2),
+            ("0.0", 1),
+            ("1e-05", 1),
+            ("123456789012345.6", 16),
+        ],
+    )
+    def test_a_float_counts_its_significant_digits_and_sign(self, text, width):
+        assert len(json.dumps(module._float_lower_bound(text))) == width
+
+    def test_an_event_too_deep_to_measure_is_counted_as_sent(self, monkeypatch):
+        monkeypatch.setattr(
+            module, "_as_the_server_parses", MagicMock(side_effect=RecursionError)
+        )
+        # Under the limit as the server measures it, were it measured.
+        event = exposure(facts={"pad": "\x00" * 30_000})
+        assert serialize_event("experiment.exposure", event) is None
+
+    @pytest.mark.parametrize("extra,queued", [(0, True), (1, False)])
+    def test_the_boundary_is_exact_as_the_server_measures(self, extra, queued):
+        # Over the limit as sent either way; the stripped NULs decide nothing.
+        base = serialize_event("experiment.exposure", exposure(facts={"pad": ""}))
+        ascii_pad = "a" * (MAX_EVENT_BYTES - base.size + extra)
+        event = exposure(facts={"pad": ascii_pad + "\x00" * 1000})
+        result = serialize_event("experiment.exposure", event)
+        assert (result is not None) is queued
+
+    def test_keys_written_twice_are_counted_once(self):
+        # json.dumps writes both `1` and `"1"` as "1"; Rails keeps the last.
+        event = exposure(facts={1: "a" * MAX_EVENT_BYTES, "1": "b"})
+        result = serialize_event("experiment.exposure", event)
+        assert result is not None
+        assert result.size > MAX_EVENT_BYTES
+
+    def test_escapes_and_nulls_the_server_keeps_skip_the_walk(self, monkeypatch):
+        walk = MagicMock(side_effect=AssertionError("walked"))
+        monkeypatch.setattr(module, "_as_the_server_parses", walk)
+        event = exposure(error_message=None, facts={"pad": '\n\t"\\' * 40_000})
+        encoded = json.dumps(event, separators=(",", ":"))
+        assert module._server_event_bytes(encoded) == len(encoded)
+
+    def test_events_are_serialized_compactly(self):
+        # The server measures compact JSON; spaces here would count against the limit.
+        encoded = serialize_event("experiment.exposure", exposure()).encoded
+        assert encoded == json.dumps(exposure(), separators=(",", ":"))
 
     def test_labels_name_the_event_not_its_index(self):
         assert serialize_event("experiment.exposure", exposure()).label == (
@@ -499,6 +636,29 @@ class TestClientDelivery:
         client.flush()
         client.shutdown()
         assert len(sent_events(opener)) == 1
+
+    def test_an_oversized_event_is_dropped_and_the_rest_of_the_batch_sent(
+        self, opener, caplog
+    ):
+        client = make_client(auto_submit=False)
+        service = ExperimentEventService(client)
+        at_limit = padded_exposure(MAX_EVENT_BYTES, call_id="at-limit")
+        too_big = padded_exposure(MAX_EVENT_BYTES + 1, call_id="pub-key-call")
+
+        with caplog.at_level(logging.WARNING):
+            service.register(registration())
+            service.expose(too_big)
+            service.expose(at_limit)
+            service.ended(ended())
+            client.flush()
+            client.shutdown()
+
+        assert sent_events(opener) == [[registration(), at_limit, ended()]]
+        assert [r.getMessage() for r in caplog.records] == [
+            f"Dropped experiment.exposure for {KEY!r} (call_id '[REDACTED]-call'): "
+            "larger than the server's 128KB per-event limit"
+        ]
+        assert client._queued_bytes == 0
 
     def test_without_an_api_key_nothing_is_queued(self, opener):
         client = make_client(api_key=None)

@@ -13,8 +13,8 @@ from collections.abc import Mapping
 from datetime import datetime
 
 from . import copilot_interceptor, httpx_interceptor
-from .apprentice_comparison_service import ApprenticeComparisonService
 from ._read_service import QueryValue
+from .apprentice_comparison_service import ApprenticeComparisonService
 from .client import CoolhandClient, get_instance, initialize, set_instance
 from .declared_context import with_context
 from .experiment_event_service import ExperimentEventService
@@ -29,8 +29,8 @@ from .feedback_service import (
 from .help_center_docs import HelpCenterDocs
 from .httpx_interceptor import DEFAULT_EXCLUDE_API_PATTERNS, DEFAULT_INTERCEPT_ADDRESSES
 from .log_service import LogService
-from .optimization_service import OptimizationService
 from .model_catalog import ModelCatalog
+from .optimization_service import OptimizationService
 from .savings_service import SavingsService
 from .step_template_service import StepTemplateService
 from .template_service import CoolhandAPIError, TemplateService, get_template_service
@@ -102,13 +102,13 @@ from .types import (
     LlmRequestTemplateStatus,
     LlmRequestTemplateSummary,
     LogPagination,
+    ModelCatalogEntry,
+    ModelDetail,
     Optimization,
     OptimizationAssignment,
     OptimizationCategory,
     OptimizationCompletionSource,
     OptimizationDetail,
-    ModelCatalogEntry,
-    ModelDetail,
     OptimizationFeedbackLink,
     OptimizationPerson,
     OptimizationSortBy,

@@ -19,7 +19,12 @@ from typing import TYPE_CHECKING, Any
 from urllib.error import HTTPError, URLError
 from urllib.request import OpenerDirector, Request
 
-from ._read_service import _error_body, _json_headers, _mask_key, _timestamp_param
+from ._read_service import (
+    _error_body,
+    _json_headers,
+    _mask_key,
+    _timestamp_param,
+)
 from .types import (
     ExperimentEndedEvent,
     ExperimentEventType,
@@ -367,6 +372,9 @@ def _describe(error: Exception, api_key: str) -> str:
     return _one_line(_mask_key(str(error) or type(error).__name__, api_key))
 
 
+_MAX_RESULTS_BYTES = 1024 * 1024
+
+
 def _post(
     opener: OpenerDirector, url: str, body: bytes, api_key: str, timeout: float
 ) -> bytes:
@@ -377,7 +385,16 @@ def _post(
         method="POST",
     )
     with opener.open(request, timeout=timeout) as response:
-        data: bytes = response.read()
+        # The reply is one small result per event; a server that sends more than this
+        # is not answering the protocol. The batch was accepted, so only its results
+        # are ignored.
+        data: bytes = response.read(_MAX_RESULTS_BYTES + 1)
+        if len(data) > _MAX_RESULTS_BYTES:
+            logger.warning(
+                "Experiment event response exceeded %d bytes; ignoring it",
+                _MAX_RESULTS_BYTES,
+            )
+            return b"{}"
         return data
 
 

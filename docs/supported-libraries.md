@@ -103,6 +103,10 @@ Non-inference management traffic is filtered by the deny-list rather than the al
 
 To override: pass `intercept_addresses=[...]` to `Coolhand()`. See [Advanced Configuration](./configuration.md#custom-intercept-addresses).
 
+### URLs in header values
+
+A header is masked whole when its *name* marks it as a credential (`Authorization`, `X-Api-Key`, `Cookie` and the like). Any other request or response header whose *value* contains a URL has that URL redacted the way the request URL is: `user:pass@` userinfo, a `#fragment` and the values of credential-named query parameters (`api_key`, `token`, `signature`, ...) are removed. This covers `Location`, `Content-Location`, `Referer`, `Link` (including relative `<...>` targets and several comma-separated entries) and URLs inside `Forwarded` / `X-Forwarded-*` values or free text; the rest of the header is left byte for byte unchanged. A value longer than 16 KiB is not scanned: if it contains `://` it is replaced with `[REDACTED]`.
+
 ### Credentials in request and response bodies
 
 Besides the Azure `data_sources` step above, a narrow redaction pass runs over every captured JSON request and response body (nested objects and arrays included). A field is replaced with `"[REDACTED]"` when its name is one of the following, ignoring case and `-`/`_` separators (so `accessToken` and `access-token` match too):

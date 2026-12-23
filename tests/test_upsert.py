@@ -18,8 +18,8 @@ class _FakeResponse:
         self._body = raw.encode("utf-8")
         self.status = status
 
-    def read(self):
-        return self._body
+    def read(self, amt=None):
+        return self._body[:amt]
 
     def __enter__(self):
         return self
@@ -51,7 +51,7 @@ class _FakeOpener:
 
 def http_error(status, body="{}"):
     error = HTTPError(url=BASE_URL, code=status, msg="error", hdrs=Message(), fp=None)
-    error.read = lambda: body.encode("utf-8")
+    error.read = lambda amt=None: body.encode("utf-8")[:amt]
     return error
 
 

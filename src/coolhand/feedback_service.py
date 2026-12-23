@@ -15,6 +15,7 @@ from ._config import (
     _normalize_base_url,
     _resolve_request_timeout,
 )
+from ._read_service import _read_capped
 from .types import Config, FeedbackData, FeedbackResponse
 from .version import __version__
 
@@ -239,7 +240,7 @@ class FeedbackService:
 
             with _opener.open(request, timeout=self.request_timeout) as resp:
                 if 200 <= resp.status < 300:
-                    body = resp.read()
+                    body = _read_capped(resp, "Feedback")
                     # A 2xx with no body (e.g. 204) has nothing to parse —
                     # treat it as success with no response data rather than
                     # letting json.loads("") raise and fall into the generic

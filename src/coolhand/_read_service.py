@@ -45,6 +45,15 @@ _MAX_PER_PAGE = 100
 
 _MAX_ERROR_BODY_CHARS = 2000
 
+# Upper bounds on what one response may make this process allocate. A hostile or
+# compromised server (or proxy) could otherwise stream an endless body into `read()`.
+# 16 MiB is far above any real payload (a full page of logs with prompts included, or
+# the whole model catalog, is well under 5 MiB). An error body is cut to
+# `_MAX_ERROR_BODY_CHARS` characters anyway, so a few KiB (4 bytes per character covers
+# multi-byte text) is all that is ever read.
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+_MAX_ERROR_READ_BYTES = 4 * _MAX_ERROR_BODY_CHARS
+
 QueryValue = bool | int | float | str | None
 
 
@@ -64,6 +73,22 @@ class CoolhandAPIError(Exception):
     def __init__(self, message: str, status: int | None = None) -> None:
         super().__init__(message)
         self.status = status
+
+
+def _read_capped(response: Any, label: str, cap: int | None = None) -> bytes:
+    """Read a response body of at most `cap` bytes, raising `CoolhandAPIError` past it.
+
+    `cap` defaults to `MAX_RESPONSE_BYTES`, looked up at call time.
+
+    Reads `cap + 1` bytes, so a body of exactly `cap` succeeds and nothing beyond one
+    extra byte is ever buffered. The message names the limit only: it never echoes any
+    of the body, which could carry the API key.
+    """
+    limit = MAX_RESPONSE_BYTES if cap is None else cap
+    data: bytes = response.read(limit + 1)
+    if len(data) > limit:
+        raise CoolhandAPIError(f"{label} response exceeded {limit} bytes")
+    return data
 
 
 def _parse_header_int(value: str | None, fallback: int) -> int:
@@ -211,7 +236,8 @@ def _masked_snippet(text: str, api_key: str) -> str:
 def _error_body(error: HTTPError, api_key: str = "") -> str:
     """Read an error response body for the message, tolerating an unreadable one."""
     try:
-        text = error.read().decode("utf-8", errors="replace")
+        # Bounded: only the first `_MAX_ERROR_BODY_CHARS` characters are ever used.
+        text = error.read(_MAX_ERROR_READ_BYTES).decode("utf-8", errors="replace")
     except Exception:
         return ""
     return _masked_snippet(text, api_key)
@@ -266,7 +292,7 @@ def _send_json(
     try:
         with opener.open(request, timeout=timeout) as response:
             status = response.status
-            raw = response.read().decode("utf-8")
+            raw = _read_capped(response, label).decode("utf-8")
     except HTTPError as error:
         raise CoolhandAPIError(
             f"{label} request failed ({error.code}): {_error_body(error, api_key)}",
@@ -384,7 +410,7 @@ class ReadService:
             with self._opener.open(
                 request, timeout=self.timeout if timeout is None else timeout
             ) as response:
-                raw = response.read().decode("utf-8")
+                raw = _read_capped(response, self._resource_label).decode("utf-8")
                 response_headers = response.headers
         except HTTPError as error:
             raise CoolhandAPIError(

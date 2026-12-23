@@ -25,6 +25,7 @@ from ._read_service import (
     CoolhandAPIError,
     _error_body,
     _masked_snippet,
+    _read_capped,
 )
 from .types import BulkLinkFeedbackResult, Config, OptimizationFeedbackLink
 from .version import __version__
@@ -296,7 +297,7 @@ class FeedbackLinkService:
         """Send `request`; return the body, raising `CoolhandAPIError` on failure."""
         try:
             with self._opener.open(request, timeout=self.timeout) as response:
-                return response.read().decode("utf-8")
+                return _read_capped(response, "Feedback link").decode("utf-8")
         except HTTPError as error:
             raise CoolhandAPIError(
                 f"Feedback link request failed ({error.code}): "

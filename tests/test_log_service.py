@@ -64,6 +64,8 @@ ALL_SEARCH_ARGS = {
     "source_api_result": "failed",
     "source_application": "claude_code",
     "project_path": "/work/app",
+    "experiment_key": "TicketTriage#call/haiku_is_enough",
+    "experiment_arm": "challenger",
     "unmatched_only": True,
     "days_back": 7,
     "since": datetime(2026, 9, 1, tzinfo=timezone.utc),
@@ -88,6 +90,8 @@ ALL_SEARCH_QUERY = {
     "source_api_result": ["failed"],
     "source_application": ["claude_code"],
     "project_path": ["/work/app"],
+    "experiment_key": ["TicketTriage#call/haiku_is_enough"],
+    "experiment_arm": ["challenger"],
     "unmatched_only": ["true"],
     "days_back": ["7"],
     "since": ["2026-09-01T00:00:00Z"],
@@ -187,6 +191,26 @@ class TestSearchLogsRequest:
         service.search_logs(**ALL_SEARCH_ARGS)
 
         assert query_of(service._opener.request) == ALL_SEARCH_QUERY
+
+    def test_experiment_filters_are_sent_alone_and_together(self):
+        service = build_service([], PAGINATION_HEADERS)
+
+        service.search_logs(experiment_arm="challenger")
+        assert query_of(service._opener.request) == {"experiment_arm": ["challenger"]}
+
+        service.search_logs(experiment_key="TicketTriage#call/x")
+        request = service._opener.request
+        assert query_of(request) == {"experiment_key": ["TicketTriage#call/x"]}
+        assert "experiment_key=TicketTriage%23call%2Fx" in request.full_url
+
+        service.search_logs(
+            experiment_key="k", experiment_arm="challenger", model="gpt-4o"
+        )
+        assert query_of(service._opener.request) == {
+            "experiment_key": ["k"],
+            "experiment_arm": ["challenger"],
+            "model": ["gpt-4o"],
+        }
 
     def test_min_cost_zero_is_sent(self):
         service = build_service([], PAGINATION_HEADERS)

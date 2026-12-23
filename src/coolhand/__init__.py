@@ -9,9 +9,11 @@ Usage:
 """
 
 import logging
+from collections.abc import Mapping
 from datetime import datetime
 
 from . import copilot_interceptor, httpx_interceptor
+from ._read_service import QueryValue
 from .apprentice_comparison_service import ApprenticeComparisonService
 from .client import CoolhandClient, get_instance, initialize, set_instance
 from .declared_context import with_context
@@ -27,6 +29,7 @@ from .feedback_service import (
 from .help_center_docs import HelpCenterDocs
 from .httpx_interceptor import DEFAULT_EXCLUDE_API_PATTERNS, DEFAULT_INTERCEPT_ADDRESSES
 from .log_service import LogService
+from .model_catalog import ModelCatalog
 from .optimization_service import OptimizationService
 from .savings_service import SavingsService
 from .step_template_service import StepTemplateService
@@ -99,6 +102,8 @@ from .types import (
     LlmRequestTemplateStatus,
     LlmRequestTemplateSummary,
     LogPagination,
+    ModelCatalogEntry,
+    ModelDetail,
     Optimization,
     OptimizationAssignment,
     OptimizationCategory,
@@ -161,6 +166,7 @@ class Coolhand(CoolhandClient):
         self._help_center_docs = HelpCenterDocs(self.config)
         self._experiment_service = ExperimentService(self.config)
         self._experiments = ExperimentEventService(self)
+        self._model_catalog = ModelCatalog(self.config)
 
         # Start monitoring
         self.start_monitoring()
@@ -759,6 +765,57 @@ class Coolhand(CoolhandClient):
         return self._help_center_docs.list_help_categories()
 
     @property
+    def model_catalog(self) -> ModelCatalog:
+        """Get the model catalog service instance."""
+        return self._model_catalog
+
+    def search_models(
+        self,
+        *,
+        source_api: str | None = None,
+        provider: str | None = None,
+        model: str | None = None,
+        model_type: str | None = None,
+        sort: str | None = None,
+        capability: str | list[str] | None = None,
+        input_modality: str | list[str] | None = None,
+        output_modality: str | list[str] | None = None,
+        available_for_bakeoff: bool | None = None,
+        include_deprecated: bool | None = None,
+        predicates: Mapping[str, QueryValue] | None = None,
+    ) -> list[ModelCatalogEntry]:
+        """Search the model and pricing catalog, sending this client's key.
+
+        The reads need no key (anonymous callers get 1 request per minute per IP; only a
+        private key lifts that, a public key does not). To use them without a `Coolhand`
+        instance, construct `ModelCatalog()` directly. See `ModelCatalog.search_models`
+        for the filters and the errors.
+        """
+        return self._model_catalog.search_models(
+            source_api=source_api,
+            provider=provider,
+            model=model,
+            model_type=model_type,
+            sort=sort,
+            capability=capability,
+            input_modality=input_modality,
+            output_modality=output_modality,
+            available_for_bakeoff=available_for_bakeoff,
+            include_deprecated=include_deprecated,
+            predicates=predicates,
+        )
+
+    def get_model(self, slug: str) -> ModelDetail:
+        """Fetch one catalog model by slug, with its full pricing record.
+
+        Raises:
+            ValueError: If `slug` is blank, not a string, or a relative path segment.
+            CoolhandAPIError: On a non-2xx response, with the HTTP status on `status`
+                (`404` for an unknown slug).
+        """
+        return self._model_catalog.get_model(slug)
+
+    @property
     def feedback_link_service(self) -> FeedbackLinkService:
         """Get the feedback link service instance."""
         return self._feedback_link_service
@@ -1118,6 +1175,9 @@ __all__ = [
     "LogService",
     "Pagination",
     "HelpCenterDocs",
+    "ModelCatalog",
+    "ModelCatalogEntry",
+    "ModelDetail",
     "RealizedSavings",
     "SavingsService",
     "SearchHelpArticlesResponse",

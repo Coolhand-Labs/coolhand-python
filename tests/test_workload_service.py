@@ -306,7 +306,7 @@ class TestGetWorkload:
         assert caught.value.status is None
 
 
-class TestGetWorkload:
+class TestGetWorkloadByHashid:
     def test_targets_the_show_endpoint_with_the_private_key(self):
         service = build_service(WORKLOAD_ROW)
 

@@ -113,7 +113,7 @@ values the API documents today but are not checked at runtime: a new `kind`, met
 ## The experiment event service (ingest key)
 
 `ch.experiments`, the experiment event service (not `ExperimentService`, which holds the
-private-key methods above), takes Squishling's experiment events and sends them, unchanged, to
+private-key methods above), takes Squishling's experiment events and sends them to
 `POST /api/v2/experiment_events` with the key the SDK is configured with. The ingest key is enough.
 
 ```python
@@ -135,6 +135,20 @@ ch.flush()  # hands pending events to the background worker; shutdown() waits fo
   lists and repeated keys are left out, and non-ASCII characters and floats are counted at their
   shortest. An event the server counts larger (it escapes `<`, `>` and `&`, for example) can still
   be sent and rejected, with the usual rejection warning.
+- **What is redacted.** Free-form, caller-supplied content gets the same redaction as captured
+  logs, on your thread before the event is queued: everything but the fields the server validates
+  by shape, so `challenger` (including `settings`), `hypothesis`, `name`, `unit`, `facts` and any
+  field the SDK doesn't know. In those, a value under a credential-named key (`api_key`,
+  `client_secret`, `authorization`, `password`, `token`, ...) becomes `[REDACTED]`, as does the
+  value of a credential-named header under `headers`; numbers, booleans and `null` are kept, so
+  `max_tokens` and `temperature` read as sent. Strings are scrubbed like an error message: URLs
+  lose query secrets (`?api_key=...`) and `user:pass@`, and bearer tokens, `sk-` style keys and
+  credential-named `name=value` pairs are masked. Keys, shapes and the structural fields (`type`,
+  `experiment_key`, `fingerprint`, `call_id`, `arm`, timestamps, `traffic_percent`, ...) are never
+  altered, and the 128KB limit below is measured on the redacted event. It is pattern-based, so
+  it won't catch a secret with no credential name or recognizable shape (a bare token in a field
+  called `note`); keep those out of events. If redaction fails (content nested deeper than 100
+  levels, say), the event is dropped with a warning rather than sent unredacted.
 - Events go out on the same background worker as captured logs, one batch at a time and taking
   turns with the logs waiting, so a slow experiment endpoint can't hold captured logs back. Events
   queued while a batch is in flight go out together: up to 500 per request, at most 50 of them

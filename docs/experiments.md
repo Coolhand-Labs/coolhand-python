@@ -188,8 +188,11 @@ Squishling reported. It returns `None` for an unknown key, any error or a timeou
 The whole call has a total deadline of 5 seconds (or `request_timeout`, if lower), covering DNS,
 connecting and reading, so a server that answers a byte at a time cannot hold the caller longer.
 The request runs on a daemon thread; at the deadline the caller gets `None` and one warning is
-logged. A request that outlives its deadline is not repeated for that key until it ends (and at most
-16 run at once), so a hung API cannot pile up threads.
+logged, and the thread ends itself at the same deadline (it reads the body in small chunks against
+it), so a server that drips a byte at a time cannot keep threads alive. Two things can still hold a
+thread past the deadline: a DNS lookup that hangs (Python cannot interrupt one) and a server that
+drips the response headers. Until it ends, a request is not repeated for that key, and at most 16
+run at once in the whole process, so a hung API cannot pile up threads.
 Each answer is cached per key for 60 seconds (the server's `Cache-Control: max-age`); a 404,
 timeout or other failure for 5 seconds. Concurrent calls for one key, from any thread, share a
 request. `aexperiment_status` runs it on a worker thread for `asyncio` callers.

@@ -21,12 +21,20 @@ class FakeResponse:
     def __init__(self, body, headers=None):
         raw = body if isinstance(body, str) else json.dumps(body)
         self._body = raw.encode("utf-8")
+        self._offset = 0
         self.headers = Message()
         for key, value in (headers or {}).items():
             self.headers[key] = value
 
     def read(self, amt=None):
         return self._body[:amt]
+
+    def read1(self, amt=-1):
+        """One chunk per call, then b"" (what a deadline-bound read loops over)."""
+        end = None if amt is None or amt < 0 else self._offset + amt
+        chunk = self._body[self._offset : end]
+        self._offset += len(chunk)
+        return chunk
 
     def __enter__(self):
         return self

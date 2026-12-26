@@ -25,6 +25,7 @@ from ._config import (
     _resolve_max_queued_bytes,
     _resolve_request_timeout,
 )
+from ._read_service import _read_capped
 from .experiment_event_service import (
     MAX_QUEUED_EVENTS,
     PendingEvents,
@@ -312,7 +313,15 @@ _SENSITIVE_QUERY_NORMALIZED = frozenset(
 
 
 def _is_sensitive_query_param(name: str) -> bool:
-    """Whether a query parameter name looks like it holds a credential."""
+    """Whether a query parameter name looks like it holds a credential.
+
+    A bracketed name (``key[]``, ``q[key]``, ``auth%5Bkey%5D``) is sensitive when any
+    of its parts is, since Rails- and PHP-style servers read ``auth[key]`` as ``key``.
+    """
+    if "[" in name or "%5b" in name.lower():
+        parts = [p for p in re.split(r"\[|\]", unquote_plus(name)) if p]
+        if len(parts) > 1 or (parts and parts[0] != name):
+            return any(_is_sensitive_query_param(p) for p in parts)
     lowered = name.lower()
     if lowered in SENSITIVE_QUERY_PARAMS:
         return True
@@ -324,15 +333,91 @@ def _is_sensitive_query_param(name: str) -> bool:
     )
 
 
+def _is_sensitive_header(name: str) -> bool:
+    """Whether a header name looks like it carries a credential."""
+    lowered = name.lower()
+    return any(s in lowered for s in SENSITIVE_HEADERS) or bool(
+        _SENSITIVE_HEADER_RE.search(lowered)
+    )
+
+
+# A header value longer than this is not scanned for URLs (servers cap a header line
+# well below it). One that still looks like it holds a URL is masked whole rather than
+# forwarded unchecked.
+_MAX_HEADER_URL_SCAN_CHARS = 16384
+# An absolute URL inside a header value: ends at whitespace, ``<``, ``>`` or ``"`` (so
+# ``Link: <url>; rel="next"`` and quoted values work), and at a ``,`` that begins the
+# next URL of a list. Every character is matched by exactly one alternative, so
+# scanning is linear.
+_HEADER_URL_RE = re.compile(
+    r"(?:https?|wss?)://(?:[^\s<>\",]|,(?!(?:https?|wss?)://))*", re.IGNORECASE
+)
+# ``<target>`` entries of a ``Link`` header, which are often relative references.
+_LINK_TARGET_RE = re.compile(r"<([^<>\s]*)>")
+# Headers whose whole value is a URL reference, absolute or relative
+# (``Location: /cb?token=S``).
+_URL_VALUED_HEADERS = frozenset(
+    {
+        "location",
+        "content-location",
+        "referer",
+        "referrer",
+        "x-original-url",
+        "x-rewrite-url",
+        "x-original-uri",
+        "x-forwarded-uri",
+        "sourcemap",
+        "x-sourcemap",
+    }
+)
+
+
+def _sanitize_header_urls(name: str, value: str) -> str:
+    """Pass every URL in a non-credential header's value through `_sanitize_url`.
+
+    Anything that is not a URL (or a URL with nothing to redact) is returned byte for
+    byte. Covers ``Location``, ``Link: <url>; rel="next"``, ``Referer``, ``Forwarded``
+    and URLs embedded in free text or comma-separated lists.
+    """
+    if len(value) > _MAX_HEADER_URL_SCAN_CHARS:
+        return _REDACTED if "://" in value else value
+    lowered = name.lower()
+    if lowered in _URL_VALUED_HEADERS:
+        stripped = value.strip()
+        # A whole-value URL reference, absolute or relative (``cb?t=S``, ``../cb?t=S``).
+        if (
+            stripped
+            and "://" not in stripped
+            and not any(c.isspace() for c in stripped)
+        ):
+            return _sanitize_url(stripped)
+    if lowered == "link":
+        value = _LINK_TARGET_RE.sub(
+            lambda m: f"<{_sanitize_url(m.group(1))}>" if m.group(1) else m.group(0),
+            value,
+        )
+    if "://" in value:
+        value = _HEADER_URL_RE.sub(lambda m: _sanitize_url(m.group(0)), value)
+    return value
+
+
 def _sanitize_headers(headers: dict[str, str]) -> dict[str, str]:
-    """Sanitize sensitive headers."""
+    """Sanitize sensitive headers.
+
+    A header whose *name* is a credential is masked. Any other header whose *value*
+    carries a URL has that URL's credentials (userinfo, fragment, sensitive query
+    parameters) redacted the way `_sanitize_url` does for the request URL.
+    """
     result = {}
     for key, value in headers.items():
-        lowered = key.lower()
-        if any(s in lowered for s in SENSITIVE_HEADERS) or _SENSITIVE_HEADER_RE.search(
-            lowered
-        ):
+        if _is_sensitive_header(key):
             result[key] = _mask_value(str(value))
+        elif isinstance(value, str):
+            try:
+                result[key] = _sanitize_header_urls(key, value)
+            except Exception:
+                # Fail closed, like the name-based branch.
+                result[key] = _mask_value(value)
         else:
             result[key] = value
     return result
@@ -593,9 +678,10 @@ _ERROR_BEARER_RE = re.compile(
 )
 _ERROR_KEY_RE = re.compile(r"\b(?:sk|pk|rk)-[A-Za-z0-9_-]{8,}")
 # h11 / httpx report a header value with illegal characters (typically a key with a
-# trailing newline) as ``Illegal header value b'<value>'``, echoing the credential.
+# trailing newline) as ``Illegal header value b'<value>'``, and http.client / urllib3
+# (so ``requests``) as ``Invalid header value b'<value>'``, echoing the credential.
 _ERROR_ILLEGAL_HEADER_RE = re.compile(
-    r"""(Illegal header value\s+)b?(?:"[^"]*"|'[^']*')""", re.IGNORECASE
+    r"""((?:Illegal|Invalid) header value\s+)b?(?:"[^"]*"|'[^']*')""", re.IGNORECASE
 )
 # ``name=value``, ``name: value``, ``"name": "value"`` and ``name='value'`` for a
 # credential-looking name. The name part is length-bounded to keep matching linear.
@@ -618,19 +704,100 @@ def _mask_error_pair(match: "re.Match[str]") -> str:
     return f"{name}{match.group('quote1')}{match.group('sep')}[REDACTED]"
 
 
+# Words that mark a field or ``name: value`` pair as a credential, matched as whole
+# words (``api_key``, ``accessToken``) rather than substrings, so ``top_keywords``,
+# ``monkey`` and ``tokenizer`` are not credentials. A compound such as ``apikey`` or
+# ``accesstoken`` (one word, six or more characters) counts when it ends in one.
+_CREDENTIAL_WORDS = frozenset(
+    {"key", "token", "secret", "password", "passwd", "passphrase", "pwd", "sas"}
+    | {"signature", "jwt", "hmac"}
+)
+_CREDENTIAL_WORD_SUFFIXES = (
+    "apikey",
+    "accesskey",
+    "secretkey",
+    "privatekey",
+    "secret",
+    "token",
+    "password",
+    "passwd",
+    "signature",
+)
+# So common in prose ("cost per token: lower", "the key: x") that a bare one followed
+# by a colon is not taken as a credential; ``=``, quotes or a longer name still are.
+_PROSE_AMBIGUOUS_WORDS = frozenset({"key", "token", "signature", "sas"})
+_NAME_WORD_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|[0-9]+")
+_PROSE_BEARER_RE = re.compile(r"\b(bearer)\s+[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE)
+
+
+def _name_words(name: str) -> list[str]:
+    return [w.lower() for w in _NAME_WORD_RE.findall(name)]
+
+
+def _is_credential_name(name: str) -> bool:
+    """Whether a field name holds a credential, judged word by word.
+
+    Unlike `_is_sensitive_body_key` (a substring test that errs toward masking),
+    ``top_keywords``, ``monkey``, ``tokenizer`` and ``disaster`` are not credentials,
+    while ``api_key``, ``apiKey``, ``accessToken`` and ``client-secret`` are.
+    ``max_tokens``-style counters are not.
+    """
+    if "connectionstring" in _normalize_key_name(name):
+        return True
+    for word in _name_words(name):
+        if word == "tokens":
+            continue
+        if word in _CREDENTIAL_WORDS or word.rstrip("s") in _CREDENTIAL_WORDS:
+            return True
+        if len(word) >= 6 and word.endswith(_CREDENTIAL_WORD_SUFFIXES):
+            return True
+    return False
+
+
+def _mask_prose_pair(match: "re.Match[str]") -> str:
+    """`_mask_error_pair` for human prose: leaves ``The key: x`` alone."""
+    name = match.group("name")
+    if not _is_credential_name(name):
+        return match.group(0)
+    sep = match.group("sep")
+    bare = _name_words(name) == [name.lower()]
+    if (
+        ":" in sep
+        and "=" not in sep
+        and not match.group("quote1")
+        and bare
+        and name.lower() in _PROSE_AMBIGUOUS_WORDS
+    ):
+        return match.group(0)
+    return _mask_error_pair(match)
+
+
+def _scrub_secrets(text: str, *, prose: bool = False) -> str:
+    """Mask the credentials in free text: URLs lose query secrets and userinfo,
+    bearer tokens, ``sk-`` style keys and credential-named pairs are masked. Never
+    truncates; a failure propagates, so the caller decides how to fail closed.
+
+    ``prose=True`` is for human-written text, where error-message heuristics misfire:
+    ``basic`` is not taken as an auth scheme ("a basic instructions prompt"), a field
+    name must be a credential word rather than contain one (``top_keywords``), and a
+    bare ``key:`` or ``token:`` followed by a colon is left alone. Everything with a
+    recognisable shape (``sk-`` keys, ``Bearer`` tokens, ``name=value``, ``"name":
+    "value"``, ``api_key: value``, URLs) is still masked."""
+    text = _ERROR_URL_RE.sub(lambda m: _sanitize_url(m.group(0)), text)
+    bearer = _PROSE_BEARER_RE if prose else _ERROR_BEARER_RE
+    text = bearer.sub(lambda m: f"{m.group(1)} [REDACTED]", text)
+    text = _ERROR_KEY_RE.sub("[REDACTED]", text)
+    text = _ERROR_ILLEGAL_HEADER_RE.sub(r"\1[REDACTED]", text)
+    return _ERROR_PAIR_RE.sub(_mask_prose_pair if prose else _mask_error_pair, text)
+
+
 def _sanitize_error(error: str) -> str:
     """Make an exception message safe to forward: URLs lose query secrets and
     userinfo (``requests`` embeds the full URL in its errors), bearer tokens,
     ``sk-`` style keys and credential-named pairs are masked, and the text is
     truncated. Fails closed to a fixed string."""
     try:
-        text = str(error)[:_MAX_ERROR_SCAN_CHARS]
-        text = _ERROR_URL_RE.sub(lambda m: _sanitize_url(m.group(0)), text)
-        text = _ERROR_BEARER_RE.sub(lambda m: f"{m.group(1)} [REDACTED]", text)
-        text = _ERROR_KEY_RE.sub("[REDACTED]", text)
-        text = _ERROR_ILLEGAL_HEADER_RE.sub(r"\1[REDACTED]", text)
-        text = _ERROR_PAIR_RE.sub(_mask_error_pair, text)
-        return text[:_MAX_ERROR_CHARS]
+        return _scrub_secrets(str(error)[:_MAX_ERROR_SCAN_CHARS])[:_MAX_ERROR_CHARS]
     except Exception:
         return "[REDACTED: error could not be sanitized]"
 
@@ -683,7 +850,9 @@ def _to_iso8601(timestamp: float) -> str:
 def _log_response_warnings(resp: Any) -> None:
     """Log any `warnings` the server attached to an accepted log. Never raises."""
     try:
-        warnings = json.loads(resp.read()).get("warnings")
+        warnings = json.loads(_read_capped(resp, "Submission", 1024 * 1024)).get(
+            "warnings"
+        )
         if isinstance(warnings, list):
             for warning in warnings:
                 # %r: a newline in server text must not forge extra log lines.

@@ -287,7 +287,7 @@ with with_context(workload={"key": "Parser#call"}, template={"key": "Parser#call
     client.chat.completions.create(...)
 ```
 
-Invalid declarations raise `ValueError` before your code runs. `WorkloadService.upsert` and `TemplateService.upsert` create or rename workloads and templates explicitly (private API key). See [Declared Workloads and Templates](./docs/declared-workloads.md).
+`with_context` never raises for a bad `workload`, `template` or `experiment`, so a declaration built from user input can't stop your LLM call: the invalid declaration is dropped, one warning is logged per process, and the call runs undeclared (a valid sibling declaration is still sent). `WorkloadService.upsert` and `TemplateService.upsert` create or rename workloads and templates explicitly (private API key). See [Declared Workloads and Templates](./docs/declared-workloads.md).
 
 ## Reading Workloads and Cost Metrics
 

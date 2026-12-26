@@ -19,7 +19,12 @@ from typing import TYPE_CHECKING, Any
 from urllib.error import HTTPError, URLError
 from urllib.request import OpenerDirector, Request
 
-from ._read_service import _error_body, _json_headers, _mask_key, _timestamp_param
+from ._read_service import (
+    _error_body,
+    _json_headers,
+    _mask_key,
+    _timestamp_param,
+)
 from .types import (
     ExperimentEndedEvent,
     ExperimentEventType,
@@ -48,6 +53,31 @@ MAX_EVENT_BYTES = 128 * 1024
 # other than tab, newline and carriage return.
 _SERVER_STRIPPED = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _BATCH_ENVELOPE_BYTES = len('{"events":[]}')
+# The fields the server validates by shape (identifiers, timestamps, numbers, flags),
+# which redaction never touches. Every other top-level field is free-form, caller-
+# supplied content: `name`, `hypothesis`, `unit`, `challenger` and `facts`, and any
+# field a later server version adds.
+_STRUCTURAL_FIELDS = frozenset(
+    {
+        "type",
+        "experiment_key",
+        "fingerprint",
+        "workload",
+        "window",
+        "traffic_percent",
+        "squawk_on_end",
+        "squishling_version",
+        "sent_at",
+        "arm",
+        "unit_bucket",
+        "call_id",
+        "request_ids",
+        "accepted_request_id",
+        "occurred_at",
+        "ended_at",
+        "noticed_at",
+    }
+)
 _RETRY_DELAY_SECONDS = 1.0
 
 
@@ -136,6 +166,73 @@ def _server_event_bytes(encoded: str) -> int:
     return len(measured.encode("utf-8", errors="ignore"))
 
 
+def _redact_open_ended(value: Any, depth: int = 0) -> Any:
+    """`value` (parsed JSON) with its credentials masked, by the client's redaction.
+
+    A field named like a credential (`api_key`, `client_secret`, `password`, ...) has
+    its value replaced by the client's `[REDACTED]`, unless that value is a number,
+    boolean or `null`, so `max_tokens` and `temperature` read as sent; under a
+    `headers` dict, the value of any credential-named header is replaced too. Every
+    string is scrubbed as prose (`_scrub_secrets(prose=True)`): URLs lose query secrets
+    and userinfo, and bearer tokens, `sk-` style keys and credential-named
+    `name=value` pairs are masked, while ordinary sentences are left as written.
+    Raises `ValueError` past the client's depth bound, for the caller to fail closed.
+    """
+    from .client import (
+        _MAX_REDACT_DEPTH,
+        _REDACTED,
+        _is_credential_name,
+        _is_sensitive_header,
+        _normalize_key_name,
+        _redact_known_secret_fields,
+        _scrub_secrets,
+    )
+
+    def walk(node: Any, depth: int, in_headers: bool = False) -> Any:
+        if depth > _MAX_REDACT_DEPTH:
+            raise ValueError("event nested too deeply to redact")
+        if isinstance(node, str):
+            return _scrub_secrets(node, prose=True)
+        if isinstance(node, list):
+            return [walk(item, depth + 1) for item in node]
+        if not isinstance(node, dict):
+            return node
+        out: dict[str, Any] = {}
+        for key, item in node.items():
+            name = _normalize_key_name(key)
+            if isinstance(item, (str, list, dict)) and (
+                _is_credential_name(key) or (in_headers and _is_sensitive_header(key))
+            ):
+                out[key] = _REDACTED
+            else:
+                out[key] = walk(item, depth + 1, in_headers=name == "headers")
+        return out
+
+    # The client's body redactor first (credential-named fields, MCP server headers),
+    # then the walk above for the names and strings it does not cover.
+    return walk(_redact_known_secret_fields(value, depth), depth)
+
+
+def _redact_event(encoded: str, event: dict[str, Any]) -> str:
+    """`encoded` with the free-form parts of `event` redacted; `encoded` itself if
+    there is nothing free-form or nothing to redact. Raises if redaction fails."""
+    if all(key in _STRUCTURAL_FIELDS for key in event):
+        return encoded
+    parsed = json.loads(encoded)
+    changed = False
+    for key, value in parsed.items():
+        if key not in _STRUCTURAL_FIELDS:
+            # Through a one-key dict, so the field's own name is checked too: an
+            # unknown top-level `api_key` or `password` is masked like a nested one.
+            redacted = _redact_open_ended({key: value})[key]
+            if redacted != value:
+                parsed[key] = redacted
+                changed = True
+    if not changed:
+        return encoded
+    return json.dumps(parsed, allow_nan=False, separators=(",", ":"))
+
+
 def serialize_event(
     expected: ExperimentEventType, event: Any, *, api_key: str = ""
 ) -> QueuedEvent | None:
@@ -145,6 +242,11 @@ def serialize_event(
     unserializable event can't sink the batch it would have joined. One over the
     server's per-event limit is dropped here too, rather than uploaded to be
     rejected; its warning masks `api_key`, as a rejection warning does.
+
+    The event's free-form parts (`challenger`, `hypothesis`, `facts`, ...) are
+    redacted first, with the client's redaction of captured logs, and the size is
+    measured on the redacted event. If redaction fails, the event is dropped with a
+    warning rather than sent unredacted.
     """
     actual = event.get("type") if isinstance(event, dict) else None
     if actual != expected:
@@ -158,6 +260,23 @@ def serialize_event(
         )
     except (TypeError, ValueError, RecursionError) as error:
         logger.warning("Dropped a %s event: %s", expected, error)
+        return None
+    if len(encoded) + _BATCH_ENVELOPE_BYTES > MAX_BATCH_BYTES:
+        # Redaction would only walk more bytes than the server could take.
+        logger.warning(
+            "Dropped a %s event: larger than the 10MB request limit", expected
+        )
+        return None
+    try:
+        encoded = _redact_event(encoded, event)
+    except Exception as error:
+        # Fail closed, as the client does for a body it cannot redact. The message is
+        # the exception type only: it could quote the content.
+        logger.warning(
+            "Dropped a %s event: its content could not be redacted (%s)",
+            expected,
+            type(error).__name__,
+        )
         return None
     size = len(encoded)  # ensure_ascii output, so characters == UTF-8 bytes
     queued = QueuedEvent(
@@ -238,15 +357,23 @@ def _is_retryable(error: Exception) -> bool:
     return not isinstance(error, ValueError)
 
 
+def _one_line(text: str) -> str:
+    """Escape line breaks so server-controlled text cannot forge extra log lines."""
+    return text.replace("\r", "\\r").replace("\n", "\\n")
+
+
 def _describe(error: Exception, api_key: str) -> str:
     if isinstance(error, HTTPError):
-        return f"({error.code}) {_error_body(error, api_key)}"
+        return f"({error.code}) {_one_line(_error_body(error, api_key))}"
     if isinstance(error, URLError):
-        return _mask_key(str(error.reason), api_key)
+        return _one_line(_mask_key(str(error.reason), api_key))
     if isinstance(error, ValueError):
         # Type only: the message of a malformed-header ValueError embeds the key.
         return type(error).__name__
-    return _mask_key(str(error) or type(error).__name__, api_key)
+    return _one_line(_mask_key(str(error) or type(error).__name__, api_key))
+
+
+_MAX_RESULTS_BYTES = 1024 * 1024
 
 
 def _post(
@@ -259,7 +386,16 @@ def _post(
         method="POST",
     )
     with opener.open(request, timeout=timeout) as response:
-        data: bytes = response.read()
+        # The reply is one small result per event; a server that sends more than this
+        # is not answering the protocol. The batch was accepted, so only its results
+        # are ignored.
+        data: bytes = response.read(_MAX_RESULTS_BYTES + 1)
+        if len(data) > _MAX_RESULTS_BYTES:
+            logger.warning(
+                "Experiment event response exceeded %d bytes; ignoring it",
+                _MAX_RESULTS_BYTES,
+            )
+            return b"{}"
         return data
 
 
@@ -325,7 +461,8 @@ class ExperimentEventService:
     go out in batches of up to 500 (at most 50 registrations and endings each) on the
     client's background worker, and pending ones are sent by `flush()` and at process
     exit. Nothing here ever raises into the caller; failures and rejected events are
-    logged.
+    logged. Credentials in an event's free-form parts are masked before it is queued
+    (see `serialize_event`).
     """
 
     def __init__(self, client: "CoolhandClient") -> None:

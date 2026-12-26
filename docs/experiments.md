@@ -113,7 +113,7 @@ values the API documents today but are not checked at runtime: a new `kind`, met
 ## The experiment event service (ingest key)
 
 `ch.experiments`, the experiment event service (not `ExperimentService`, which holds the
-private-key methods above), takes Squishling's experiment events and sends them, unchanged, to
+private-key methods above), takes Squishling's experiment events and sends them to
 `POST /api/v2/experiment_events` with the key the SDK is configured with. The ingest key is enough.
 
 ```python
@@ -135,6 +135,24 @@ ch.flush()  # hands pending events to the background worker; shutdown() waits fo
   lists and repeated keys are left out, and non-ASCII characters and floats are counted at their
   shortest. An event the server counts larger (it escapes `<`, `>` and `&`, for example) can still
   be sent and rejected, with the usual rejection warning.
+- **What is redacted.** Free-form, caller-supplied content gets the same redaction as captured
+  logs, on your thread before the event is queued: everything but the fields the server validates
+  by shape, so `challenger` (including `settings`), `hypothesis`, `name`, `unit`, `facts` and any
+  field the SDK doesn't know. In those, a value under a credential-named key (`api_key`,
+  `client_secret`, `authorization`, `password`, `token`, ...) becomes `[REDACTED]`, as does the
+  value of a credential-named header under `headers`; numbers, booleans and `null` are kept, so
+  `max_tokens` and `temperature` read as sent. A key counts when a whole word of its name is a
+  credential word (`api_key`, `apiKey`, `clientSecret`), not when it merely contains one
+  (`top_keywords`, `tokenizer` are kept); a bare `key` or `primary_key` is masked, since it
+  can't be told apart. Strings are scrubbed as prose: URLs lose query secrets (`?api_key=...`)
+  and `user:pass@`, and `Bearer` tokens, `sk-` style keys and credential-named pairs
+  (`api_key=...`, `api_key: ...`, `"token": "..."`, `password: ...`) are masked, while ordinary
+  sentences ("Cost per token: lower", "a basic instructions prompt") are left as written. Keys, shapes and the structural fields (`type`,
+  `experiment_key`, `fingerprint`, `call_id`, `arm`, timestamps, `traffic_percent`, ...) are never
+  altered, and the 128KB limit below is measured on the redacted event. It is pattern-based, so
+  it won't catch a secret with no credential name or recognizable shape (a bare token in a field
+  called `note`); keep those out of events. If redaction fails (content nested deeper than 100
+  levels, say), the event is dropped with a warning rather than sent unredacted.
 - Events go out on the same background worker as captured logs, one batch at a time and taking
   turns with the logs waiting, so a slow experiment endpoint can't hold captured logs back. Events
   queued while a batch is in flight go out together: up to 500 per request, at most 50 of them
@@ -167,8 +185,11 @@ if status is None or status["status"] != "running":
 started_at, evaluate_at, ended_at, revisions}`, where each revision (one per fingerprint) has its
 own `status`. It works with either key; with the ingest key the server answers only for experiments
 Squishling reported. It returns `None` for an unknown key, any error or a timeout, and never raises.
-Connecting and each read time out after 5 seconds (or `request_timeout`, if lower), so one request
-can take longer in total; callers waiting on another thread's request stop waiting after 6 seconds.
+The whole call has a total deadline of 5 seconds (or `request_timeout`, if lower), covering DNS,
+connecting and reading, so a server that answers a byte at a time cannot hold the caller longer.
+The request runs on a daemon thread; at the deadline the caller gets `None` and one warning is
+logged. A request that outlives its deadline is not repeated for that key until it ends (and at most
+16 run at once), so a hung API cannot pile up threads.
 Each answer is cached per key for 60 seconds (the server's `Cache-Control: max-age`); a 404,
 timeout or other failure for 5 seconds. Concurrent calls for one key, from any thread, share a
 request. `aexperiment_status` runs it on a worker thread for `asyncio` callers.

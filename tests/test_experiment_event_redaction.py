@@ -224,3 +224,67 @@ def test_unknown_top_level_fields_are_treated_as_free_form(kind):
     base = registration() if kind == "experiment.registered" else exposure()
     sent = wire(kind, {**base, "extra": {"api_key": "sk-abcdefghijklmnop"}})
     assert sent["extra"] == {"api_key": REDACTED}
+
+
+class TestProseIsNotOverMasked:
+    """Free-form event text keeps ordinary sentences; credentials are still masked."""
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "Cost per token: lower",
+            "The key: a shorter prompt",
+            "A basic instructions prompt lowers cost",
+            "Basic prompt engineering beats tokenizer tweaks",
+        ],
+    )
+    def test_ordinary_sentences_are_unchanged(self, text):
+        from coolhand.experiment_event_service import _redact_open_ended
+
+        assert _redact_open_ended(text) == text
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "Bearer abcdefgh12345678",
+            "api_key=SECRETVALUE1",
+            "api_key: SECRETVALUE1",
+            "password: hunter22",
+            '"token": "SECRETVALUE1"',
+            "sk-abcdefghijklmnop",
+            "see https://h.example/x?api_key=SECRETVALUE1",
+        ],
+    )
+    def test_credential_shapes_are_still_masked(self, text):
+        from coolhand.experiment_event_service import _redact_open_ended
+
+        assert "SECRETVALUE1" not in _redact_open_ended(text)
+        assert "hunter22" not in _redact_open_ended(text)
+        assert "abcdefgh12345678" not in _redact_open_ended(text)
+        assert "abcdefghijklmnop" not in _redact_open_ended(text)
+
+    @pytest.mark.parametrize(
+        "name", ["top_keywords", "monkey", "tokenizer", "disaster", "max_tokens"]
+    )
+    def test_names_that_merely_contain_a_credential_word_are_kept(self, name):
+        from coolhand.experiment_event_service import _redact_open_ended
+
+        assert _redact_open_ended({name: "value"}) == {name: "value"}
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "api_key",
+            "apiKey",
+            "clientSecret",
+            "access_token",
+            "client-secret",
+            "password",
+            "connection_string",
+            "primary_key",
+        ],
+    )
+    def test_credential_named_fields_are_masked(self, name):
+        from coolhand.experiment_event_service import _redact_open_ended
+
+        assert _redact_open_ended({name: "value"}) == {name: "[REDACTED]"}

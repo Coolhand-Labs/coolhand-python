@@ -704,15 +704,91 @@ def _mask_error_pair(match: "re.Match[str]") -> str:
     return f"{name}{match.group('quote1')}{match.group('sep')}[REDACTED]"
 
 
-def _scrub_secrets(text: str) -> str:
+# Words that mark a field or ``name: value`` pair as a credential, matched as whole
+# words (``api_key``, ``accessToken``) rather than substrings, so ``top_keywords``,
+# ``monkey`` and ``tokenizer`` are not credentials. A compound such as ``apikey`` or
+# ``accesstoken`` (one word, six or more characters) counts when it ends in one.
+_CREDENTIAL_WORDS = frozenset(
+    {"key", "token", "secret", "password", "passwd", "passphrase", "pwd", "sas"}
+    | {"signature", "jwt", "hmac"}
+)
+_CREDENTIAL_WORD_SUFFIXES = (
+    "apikey",
+    "accesskey",
+    "secretkey",
+    "privatekey",
+    "secret",
+    "token",
+    "password",
+    "passwd",
+    "signature",
+)
+# So common in prose ("cost per token: lower", "the key: x") that a bare one followed
+# by a colon is not taken as a credential; ``=``, quotes or a longer name still are.
+_PROSE_AMBIGUOUS_WORDS = frozenset({"key", "token", "signature", "sas"})
+_NAME_WORD_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|[0-9]+")
+_PROSE_BEARER_RE = re.compile(r"\b(bearer)\s+[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE)
+
+
+def _name_words(name: str) -> list[str]:
+    return [w.lower() for w in _NAME_WORD_RE.findall(name)]
+
+
+def _is_credential_name(name: str) -> bool:
+    """Whether a field name holds a credential, judged word by word.
+
+    Unlike `_is_sensitive_body_key` (a substring test that errs toward masking),
+    ``top_keywords``, ``monkey``, ``tokenizer`` and ``disaster`` are not credentials,
+    while ``api_key``, ``apiKey``, ``accessToken`` and ``client-secret`` are.
+    ``max_tokens``-style counters are not.
+    """
+    if "connectionstring" in _normalize_key_name(name):
+        return True
+    for word in _name_words(name):
+        if word == "tokens":
+            continue
+        if word in _CREDENTIAL_WORDS or word.rstrip("s") in _CREDENTIAL_WORDS:
+            return True
+        if len(word) >= 6 and word.endswith(_CREDENTIAL_WORD_SUFFIXES):
+            return True
+    return False
+
+
+def _mask_prose_pair(match: "re.Match[str]") -> str:
+    """`_mask_error_pair` for human prose: leaves ``The key: x`` alone."""
+    name = match.group("name")
+    if not _is_credential_name(name):
+        return match.group(0)
+    sep = match.group("sep")
+    bare = _name_words(name) == [name.lower()]
+    if (
+        ":" in sep
+        and "=" not in sep
+        and not match.group("quote1")
+        and bare
+        and name.lower() in _PROSE_AMBIGUOUS_WORDS
+    ):
+        return match.group(0)
+    return _mask_error_pair(match)
+
+
+def _scrub_secrets(text: str, *, prose: bool = False) -> str:
     """Mask the credentials in free text: URLs lose query secrets and userinfo,
     bearer tokens, ``sk-`` style keys and credential-named pairs are masked. Never
-    truncates; a failure propagates, so the caller decides how to fail closed."""
+    truncates; a failure propagates, so the caller decides how to fail closed.
+
+    ``prose=True`` is for human-written text, where error-message heuristics misfire:
+    ``basic`` is not taken as an auth scheme ("a basic instructions prompt"), a field
+    name must be a credential word rather than contain one (``top_keywords``), and a
+    bare ``key:`` or ``token:`` followed by a colon is left alone. Everything with a
+    recognisable shape (``sk-`` keys, ``Bearer`` tokens, ``name=value``, ``"name":
+    "value"``, ``api_key: value``, URLs) is still masked."""
     text = _ERROR_URL_RE.sub(lambda m: _sanitize_url(m.group(0)), text)
-    text = _ERROR_BEARER_RE.sub(lambda m: f"{m.group(1)} [REDACTED]", text)
+    bearer = _PROSE_BEARER_RE if prose else _ERROR_BEARER_RE
+    text = bearer.sub(lambda m: f"{m.group(1)} [REDACTED]", text)
     text = _ERROR_KEY_RE.sub("[REDACTED]", text)
     text = _ERROR_ILLEGAL_HEADER_RE.sub(r"\1[REDACTED]", text)
-    return _ERROR_PAIR_RE.sub(_mask_error_pair, text)
+    return _ERROR_PAIR_RE.sub(_mask_prose_pair if prose else _mask_error_pair, text)
 
 
 def _sanitize_error(error: str) -> str:

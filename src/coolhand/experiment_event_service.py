@@ -173,15 +173,15 @@ def _redact_open_ended(value: Any, depth: int = 0) -> Any:
     its value replaced by the client's `[REDACTED]`, unless that value is a number,
     boolean or `null`, so `max_tokens` and `temperature` read as sent; under a
     `headers` dict, the value of any credential-named header is replaced too. Every
-    string is scrubbed as an error message is: URLs lose query secrets and userinfo,
-    and bearer tokens, `sk-` style keys and credential-named `name=value` pairs are
-    masked. Raises `ValueError` past the client's depth bound, for the caller to fail
-    closed.
+    string is scrubbed as prose (`_scrub_secrets(prose=True)`): URLs lose query secrets
+    and userinfo, and bearer tokens, `sk-` style keys and credential-named
+    `name=value` pairs are masked, while ordinary sentences are left as written.
+    Raises `ValueError` past the client's depth bound, for the caller to fail closed.
     """
     from .client import (
         _MAX_REDACT_DEPTH,
         _REDACTED,
-        _is_sensitive_body_key,
+        _is_credential_name,
         _is_sensitive_header,
         _normalize_key_name,
         _redact_known_secret_fields,
@@ -192,7 +192,7 @@ def _redact_open_ended(value: Any, depth: int = 0) -> Any:
         if depth > _MAX_REDACT_DEPTH:
             raise ValueError("event nested too deeply to redact")
         if isinstance(node, str):
-            return _scrub_secrets(node)
+            return _scrub_secrets(node, prose=True)
         if isinstance(node, list):
             return [walk(item, depth + 1) for item in node]
         if not isinstance(node, dict):
@@ -201,8 +201,7 @@ def _redact_open_ended(value: Any, depth: int = 0) -> Any:
         for key, item in node.items():
             name = _normalize_key_name(key)
             if isinstance(item, (str, list, dict)) and (
-                (_is_sensitive_body_key(key) and not name.endswith("tokens"))
-                or (in_headers and _is_sensitive_header(key))
+                _is_credential_name(key) or (in_headers and _is_sensitive_header(key))
             ):
                 out[key] = _REDACTED
             else:

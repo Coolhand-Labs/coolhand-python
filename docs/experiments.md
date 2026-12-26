@@ -141,9 +141,13 @@ ch.flush()  # hands pending events to the background worker; shutdown() waits fo
   field the SDK doesn't know. In those, a value under a credential-named key (`api_key`,
   `client_secret`, `authorization`, `password`, `token`, ...) becomes `[REDACTED]`, as does the
   value of a credential-named header under `headers`; numbers, booleans and `null` are kept, so
-  `max_tokens` and `temperature` read as sent. Strings are scrubbed like an error message: URLs
-  lose query secrets (`?api_key=...`) and `user:pass@`, and bearer tokens, `sk-` style keys and
-  credential-named `name=value` pairs are masked. Keys, shapes and the structural fields (`type`,
+  `max_tokens` and `temperature` read as sent. A key counts when a whole word of its name is a
+  credential word (`api_key`, `apiKey`, `clientSecret`), not when it merely contains one
+  (`top_keywords`, `tokenizer` are kept); a bare `key` or `primary_key` is masked, since it
+  can't be told apart. Strings are scrubbed as prose: URLs lose query secrets (`?api_key=...`)
+  and `user:pass@`, and `Bearer` tokens, `sk-` style keys and credential-named pairs
+  (`api_key=...`, `api_key: ...`, `"token": "..."`, `password: ...`) are masked, while ordinary
+  sentences ("Cost per token: lower", "a basic instructions prompt") are left as written. Keys, shapes and the structural fields (`type`,
   `experiment_key`, `fingerprint`, `call_id`, `arm`, timestamps, `traffic_percent`, ...) are never
   altered, and the 128KB limit below is measured on the redacted event. It is pattern-based, so
   it won't catch a secret with no credential name or recognizable shape (a bare token in a field

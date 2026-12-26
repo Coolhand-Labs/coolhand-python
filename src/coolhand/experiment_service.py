@@ -56,11 +56,34 @@ _FAILED_STATUS_CACHE_SECONDS = 5.0
 # seconds, not the SDK-wide 30s request timeout. This is both the per-socket-operation
 # timeout and, with `request_timeout` if lower, the total wall-clock deadline of a call.
 _STATUS_TIMEOUT_SECONDS = 5.0
-# Fetches that outlived their deadline keep their daemon thread until the socket gives
-# up (a server dripping a byte at a time can hold it for a long while). At most one runs
-# per key, and at most this many in all; past that, calls answer None without a request.
+# A fetch that outlives its caller's deadline keeps its daemon thread only until the
+# fetch notices the same deadline: the body is read in small chunks against it, and each
+# `recv` is capped at the time left. What can still hold a thread longer is a hung DNS
+# lookup (not interruptible from Python) or a server dripping the response *headers*,
+# each byte inside the socket timeout. At most one fetch runs per key, and at most this
+# many in the whole process (all services together); past that, calls answer None
+# without a request.
 _MAX_STATUS_FETCHES = 16
 _STATUSES = get_args(ExperimentStatus)
+
+# Fetch threads running right now, across every service in the process.
+_active_status_fetches = 0
+_active_status_fetches_lock = threading.Lock()
+
+
+def _acquire_status_fetch_slot() -> bool:
+    global _active_status_fetches
+    with _active_status_fetches_lock:
+        if _active_status_fetches >= _MAX_STATUS_FETCHES:
+            return False
+        _active_status_fetches += 1
+        return True
+
+
+def _release_status_fetch_slot() -> None:
+    global _active_status_fetches
+    with _active_status_fetches_lock:
+        _active_status_fetches = max(0, _active_status_fetches - 1)
 
 
 class _StatusEntry:
@@ -79,7 +102,11 @@ _live_services: "weakref.WeakSet[ExperimentService]" = weakref.WeakSet()
 def _reset_status_caches_after_fork() -> None:
     """Runs in a fork() child. The child inherits each status cache, including any
     entry a parent thread was still fetching, which nothing in the child will ever
-    finish, and `_status_lock` in whatever state that thread left it."""
+    finish, and `_status_lock` in whatever state that thread left it. Those threads do
+    not exist in the child either, so its fetch-slot count starts over too."""
+    global _active_status_fetches, _active_status_fetches_lock
+    _active_status_fetches_lock = threading.Lock()
+    _active_status_fetches = 0
     for service in list(_live_services):
         try:
             service._init_status_cache()
@@ -162,7 +189,7 @@ class ExperimentService(ReadService):
     def _init_status_cache(self) -> None:
         self._status_cache: dict[str, _StatusEntry] = {}
         self._status_lock = threading.Lock()
-        # Keys whose fetch thread is still running, so a hung fetch is never doubled.
+        # Keys whose fetch thread is still running, so a slow fetch is never doubled.
         self._status_inflight: dict[str, threading.Thread] = {}
 
     def list_experiments(
@@ -393,8 +420,10 @@ class ExperimentService(ReadService):
         failure for 5), and concurrent calls for one key share a request. The whole call
         has a deadline of 5 seconds (or `request_timeout`, if lower), covering DNS,
         connecting and reading however slowly the server answers: the request runs on
-        a daemon thread, and a caller that reaches the deadline gets `None`. A request
-        that outlives its deadline is not repeated for that key until it ends.
+        a daemon thread, and a caller that reaches the deadline gets `None`. The thread
+        stops itself at the same deadline (it reads the body against it), except while
+        stuck in DNS or in a response-header drip; until it ends the request is not
+        repeated for that key, and at most 16 run in the process.
 
         Returns:
             `{key, status, started_at, evaluate_at, ended_at, revisions}`, or `None` for
@@ -414,12 +443,10 @@ class ExperimentService(ReadService):
                     entry = _StatusEntry(now + _STATUS_CACHE_SECONDS)
                     entry.deadline_at = now + deadline
                     self._status_cache[key] = entry
-                    if (
-                        key in self._status_inflight
-                        or len(self._status_inflight) >= _MAX_STATUS_FETCHES
-                    ):
-                        # The previous fetch for this key (or too many) is still
-                        # hanging: answer None for the failure TTL, start nothing.
+                    if key in self._status_inflight or not _acquire_status_fetch_slot():
+                        # The previous fetch for this key (or too many in the
+                        # process) is still running: answer None for the failure TTL,
+                        # start nothing.
                         entry.expires_at = now + _FAILED_STATUS_CACHE_SECONDS
                         entry.done.set()
                     else:
@@ -438,6 +465,7 @@ class ExperimentService(ReadService):
                 except BaseException:
                     with self._status_lock:
                         self._status_inflight.pop(key, None)
+                    _release_status_fetch_slot()
                     self._finish_status(entry, None, interrupted=True)
                     raise
             try:
@@ -445,10 +473,9 @@ class ExperimentService(ReadService):
                     max(0.0, entry.deadline_at - time.monotonic())
                 )
             except BaseException:
-                # Interrupted (a worker time limit, KeyboardInterrupt): cache nothing,
-                # so the next call asks again.
-                if owner:
-                    entry.expires_at = 0.0
+                # Interrupted (a worker time limit, KeyboardInterrupt) while waiting.
+                # The fetch thread carries on and settles the entry: a call arriving
+                # before its deadline shares it, a later one reads its cached answer.
                 raise
             if not finished:
                 self._expire_status(key, entry, deadline)
@@ -502,6 +529,7 @@ class ExperimentService(ReadService):
             with self._status_lock:
                 if self._status_inflight.get(key) is threading.current_thread():
                     del self._status_inflight[key]
+            _release_status_fetch_slot()
             # A fetch that finishes after its deadline is discarded.
             self._finish_status(entry, value, interrupted)
 
@@ -516,8 +544,12 @@ class ExperimentService(ReadService):
             url = _by_key_url(
                 self.config["base_url"], EXPERIMENTS_ENDPOINT, key, "experiment_status"
             )
+            # The same deadline the callers wait to: when they give up, so does this.
             body, _headers = self._get_json_object(
-                url, "Experiment", min(self.timeout, _STATUS_TIMEOUT_SECONDS)
+                url,
+                "Experiment",
+                min(self.timeout, _STATUS_TIMEOUT_SECONDS),
+                deadline=entry.deadline_at,
             )
             status = _to_status_info(body)
             if status is None:

@@ -684,8 +684,13 @@ _ERROR_ILLEGAL_HEADER_RE = re.compile(
     r"""((?:Illegal|Invalid) header value\s+)b?(?:"[^"]*"|'[^']*')""", re.IGNORECASE
 )
 # ``name=value``, ``name: value``, ``"name": "value"`` and ``name='value'`` for a
-# credential-looking name. The name part is length-bounded to keep matching linear.
+# credential-looking name. The name part is length-bounded (64 + keyword + 64, at most
+# 137 characters). The leading lookahead only rejects, cheaply, a start position whose
+# run of name characters is not followed by a quote or separator within that span, so
+# a long run of ``[A-Za-z0-9_-]`` costs one bounded scan per character instead of
+# backtracking through every keyword split; it never changes what matches.
 _ERROR_PAIR_RE = re.compile(
+    r"""(?=[A-Za-z0-9_-]{0,137}["']?\s*[=:])"""
     r"""(?P<name>[A-Za-z0-9_-]{0,64}(?:key|token|secret|password|passwd|signature|jwt)"""
     r"""[A-Za-z0-9_-]{0,64})(?P<quote1>["']?)(?P<sep>\s*[=:]\s*)"""
     r"""(?:"[^"]*"|'[^']*'|[^\s&,;'"}\]]+)""",
@@ -772,6 +777,26 @@ def _mask_prose_pair(match: "re.Match[str]") -> str:
     return _mask_error_pair(match)
 
 
+def _may_hold_secret(text: str, *, prose: bool = False) -> bool:
+    """Whether `_scrub_secrets` could change `text`. A `False` is exact (it then
+    returns `text` as is), so a caller may skip scrubbing; a `True` is only a maybe.
+
+    Every pattern in `_scrub_secrets` needs one of these to match: a ``:`` (a URL's
+    ``://`` or a pair's separator), an ``=``, ``k-`` (``sk-``, ``pk-``, ``rk-``),
+    ``bearer`` (and ``basic``, unless `prose`), or ``header value``. Keep it in step
+    with those patterns.
+    """
+    if ":" in text or "=" in text:
+        return True
+    lowered = text.lower()
+    return (
+        "k-" in lowered
+        or "bearer" in lowered
+        or "header value" in lowered
+        or (not prose and "basic" in lowered)
+    )
+
+
 def _scrub_secrets(text: str, *, prose: bool = False) -> str:
     """Mask the credentials in free text: URLs lose query secrets and userinfo,
     bearer tokens, ``sk-`` style keys and credential-named pairs are masked. Never
@@ -783,11 +808,15 @@ def _scrub_secrets(text: str, *, prose: bool = False) -> str:
     bare ``key:`` or ``token:`` followed by a colon is left alone. Everything with a
     recognisable shape (``sk-`` keys, ``Bearer`` tokens, ``name=value``, ``"name":
     "value"``, ``api_key: value``, URLs) is still masked."""
+    if not _may_hold_secret(text, prose=prose):
+        return text
     text = _ERROR_URL_RE.sub(lambda m: _sanitize_url(m.group(0)), text)
     bearer = _PROSE_BEARER_RE if prose else _ERROR_BEARER_RE
     text = bearer.sub(lambda m: f"{m.group(1)} [REDACTED]", text)
     text = _ERROR_KEY_RE.sub("[REDACTED]", text)
     text = _ERROR_ILLEGAL_HEADER_RE.sub(r"\1[REDACTED]", text)
+    if "=" not in text and ":" not in text:
+        return text  # a pair needs a separator; skip the costliest pattern
     return _ERROR_PAIR_RE.sub(_mask_prose_pair if prose else _mask_error_pair, text)
 
 

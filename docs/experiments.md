@@ -152,7 +152,12 @@ ch.flush()  # hands pending events to the background worker; shutdown() waits fo
   altered, and the 128KB limit below is measured on the redacted event. It is pattern-based, so
   it won't catch a secret with no credential name or recognizable shape (a bare token in a field
   called `note`); keep those out of events. If redaction fails (content nested deeper than 100
-  levels, say), the event is dropped with a warning rather than sent unredacted.
+  levels, say), the event is dropped with a warning rather than sent unredacted. Redaction is
+  bounded so it can't stall your thread: an event over 768KB serialized is dropped before any
+  scrubbing; a string over 16KiB that could hold a secret (it has a `:`, an `=`, `k-`, or `bearer`
+  in it) is replaced by `[REDACTED]` unscanned, and so is each string past the first 128KB of
+  scanned characters in one event. Such masking never brings an event over the 128KB limit back
+  under it; that event is dropped.
 - Events go out on the same background worker as captured logs, one batch at a time and taking
   turns with the logs waiting, so a slow experiment endpoint can't hold captured logs back. Events
   queued while a batch is in flight go out together: up to 500 per request, at most 50 of them

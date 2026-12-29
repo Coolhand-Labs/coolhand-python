@@ -478,3 +478,38 @@ class TestSubmissionWarningsCap:
 
         response.read.assert_called_once_with(1024 * 1024 + 1)
         assert "Coolhand warning" not in caplog.text
+
+
+class TestReadBeforeDeadline:
+    def test_reads_in_small_chunks_and_keeps_the_cap_semantics(self):
+        cap = 20000
+        deadline = time.monotonic() + 5
+        assert len(_read_capped(FakeResponse("a" * cap), "X", cap, deadline)) == cap
+        with pytest.raises(CoolhandAPIError, match="X response exceeded 1000 bytes"):
+            _read_capped(FakeResponse("a" * 1001), "X", 1000, time.monotonic() + 5)
+
+    def test_each_read_is_at_most_one_chunk(self):
+        response = MagicMock()
+        response.read1.side_effect = [b"a" * 8192, b"b" * 1808, b""]
+        body = _read_capped(response, "X", 100000, time.monotonic() + 5)
+        assert len(body) == 10000
+        assert [call.args[0] for call in response.read1.call_args_list] == [
+            8192,
+            8192,
+            8192,
+        ]
+
+    def test_an_expired_deadline_raises_timeout_error(self):
+        with pytest.raises(TimeoutError):
+            _read_capped(FakeResponse("{}"), "X", None, time.monotonic() - 1)
+
+    def test_a_deadline_that_passes_mid_body_raises_timeout_error(self):
+        deadline = time.monotonic() + 0.2
+
+        class Drip:
+            def read1(self, amt):
+                time.sleep(0.1)
+                return b"x"
+
+        with pytest.raises(TimeoutError):
+            _read_capped(Drip(), "X", None, deadline)

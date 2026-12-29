@@ -102,6 +102,37 @@ class TestCreateFeedback:
         # Verify API was called
         mock_feedback_urlopen.assert_called_once()
 
+    def test_feedback_response_types_optional_reference_number(self):
+        """`reference_number` is a declared, optional key on FeedbackResponse."""
+        from coolhand import FeedbackResponse
+
+        assert "reference_number" in FeedbackResponse.__optional_keys__
+        assert FeedbackResponse.__annotations__["reference_number"] is str
+
+    def test_create_feedback_passes_reference_number_through(
+        self, feedback_service, mock_feedback_urlopen
+    ):
+        """A `reference_number` the server returns is passed through unchanged."""
+        body = json.loads(mock_feedback_urlopen.return_value.read.return_value)
+        body["reference_number"] = "FB-1234"
+        mock_feedback_urlopen.return_value.read.return_value = json.dumps(body).encode(
+            "utf-8"
+        )
+
+        result = feedback_service.create_feedback({"sentiment": "like"})
+
+        assert result is not None
+        assert result["reference_number"] == "FB-1234"
+
+    def test_create_feedback_reference_number_absent_when_not_returned(
+        self, feedback_service, mock_feedback_urlopen
+    ):
+        """The API does not return `reference_number` yet; it must stay absent."""
+        result = feedback_service.create_feedback({"sentiment": "like"})
+
+        assert result is not None
+        assert "reference_number" not in result
+
     def test_create_feedback_with_revised_output(
         self, feedback_service, mock_feedback_urlopen
     ):

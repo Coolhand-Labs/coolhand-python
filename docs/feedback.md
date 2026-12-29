@@ -38,6 +38,8 @@ coolhand.create_feedback({
 })
 ```
 
+The result is typed as `FeedbackResponse`, which declares an optional `reference_number` (a short reference to quote when following up on a report). The Coolhand API does not return it yet, so treat it as absent for now (`result.get('reference_number')`); the field name is a proposal and may change once the server settles on one.
+
 ## Async Usage
 
 Inside an event loop (e.g. an async web handler), use `acreate_feedback` instead of `create_feedback` so the HTTP call doesn't block the loop:

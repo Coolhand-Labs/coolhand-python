@@ -116,6 +116,10 @@ class FeedbackResponse(TypedDict, total=False):
     client_unique_id: str | None
     creator_type: Literal["human", "agent", "unknown"] | None
     workload_id: str | None
+    # Short reference to quote when following up on a report. A proposed field: the
+    # REST API does not return it yet (server proposal: Coolhand-Labs/coolhand#2713),
+    # so it is typed-only and absent in practice until the server provides it.
+    reference_number: str
     created_at: str
     updated_at: str
 

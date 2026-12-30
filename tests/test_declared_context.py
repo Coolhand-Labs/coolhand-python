@@ -18,6 +18,16 @@ from coolhand.declared_context import snapshot
 LLM_URL = "https://api.openai.com/v1/chat/completions"
 
 
+@pytest.fixture(autouse=True)
+def fresh_identity_warning():
+    """The invalid-declaration warning fires once per process; reset it per test."""
+    from coolhand import declared_context
+
+    declared_context._warned_invalid_identity.clear()
+    yield
+    declared_context._warned_invalid_identity.clear()
+
+
 class TestNesting:
     def test_no_context_snapshot_is_none(self):
         assert snapshot() is None
@@ -264,11 +274,10 @@ class TestScopeReuseAndConcurrency:
         with with_context(workload={"key": "W"}):
             assert await asyncio.to_thread(snapshot) == {"workload": {"key": "W"}}
 
-    def test_failed_inner_entry_leaves_outer_context_intact(self):
+    def test_dropped_inner_template_leaves_outer_context_intact(self):
         with with_context(reporter="outer"):
-            with pytest.raises(ValueError):
-                with with_context(template={"key": "t"}):
-                    pass
+            with with_context(template={"key": "t"}):
+                assert snapshot() == {"reporter": "outer"}
             assert snapshot() == {"reporter": "outer"}
         assert snapshot() is None
 
@@ -277,45 +286,61 @@ class TestScopeReuseAndConcurrency:
             assert snapshot() == {"template": {"id": "t1", "key": "t"}}
 
 
-class TestValidation:
-    @pytest.mark.parametrize("bad", ["W", ["key"], 5])
-    def test_non_mapping_workload(self, bad):
-        with pytest.raises(ValueError, match="workload"):
-            with_context(workload=bad)
+def _declared_inside(**kwargs):
+    """What a block declaring `kwargs` sees, proving the body ran."""
+    ran = []
+    with with_context(**kwargs):
+        ran.append(snapshot())
+    assert len(ran) == 1
+    return ran[0]
 
-    def test_non_mapping_template(self):
-        with pytest.raises(ValueError, match="template"):
-            with_context(workload={"key": "W"}, template="t")
+
+BAD_KEYS = [
+    "",
+    " lead",
+    "trail ",
+    "x" * 256,
+    "a\x00b",
+    "a\nb",
+    "zero\u200bwidth",
+    "bad\ud800surrogate",
+    "/leading",
+    "trailing/",
+    "dou//ble",
+    5,
+]
+
+
+class TestValidation:
+    """A bad workload/template is dropped with a warning; with_context never raises."""
+
+    @pytest.mark.parametrize("bad", ["W", ["key"], 5])
+    def test_non_mapping_workload_is_dropped(self, bad):
+        assert _declared_inside(workload=bad) is None
+
+    def test_non_mapping_template_is_dropped_but_workload_kept(self):
+        assert _declared_inside(workload={"key": "W"}, template="t") == {
+            "workload": {"key": "W"}
+        }
 
     @pytest.mark.parametrize("bad", [{}, {"id": ""}, {"id": "  "}, {"name": "n"}])
-    def test_needs_id_or_key(self, bad):
-        with pytest.raises(ValueError, match="id.*key"):
-            with_context(workload=bad)
+    def test_needs_id_or_key(self, bad, caplog):
+        with caplog.at_level(logging.WARNING, logger="coolhand.declared_context"):
+            assert _declared_inside(workload=bad) is None
+        assert "needs an 'id' or a 'key'" in caplog.text
 
     def test_non_string_id(self):
-        with pytest.raises(ValueError, match="id"):
-            with_context(workload={"id": 5})
+        assert _declared_inside(workload={"id": 5}) is None
 
-    @pytest.mark.parametrize(
-        "key",
-        [
-            "",
-            " lead",
-            "trail ",
-            "x" * 256,
-            "a\x00b",
-            "a\nb",
-            "zero​width",
-            "bad\ud800surrogate",
-            "/leading",
-            "trailing/",
-            "dou//ble",
-            5,
-        ],
-    )
-    def test_invalid_keys(self, key):
-        with pytest.raises(ValueError):
-            with_context(workload={"key": key})
+    @pytest.mark.parametrize("key", BAD_KEYS)
+    def test_invalid_workload_keys(self, key):
+        assert _declared_inside(workload={"key": key}) is None
+
+    @pytest.mark.parametrize("key", BAD_KEYS)
+    def test_invalid_template_keys(self, key):
+        assert _declared_inside(workload={"key": "W"}, template={"key": key}) == {
+            "workload": {"key": "W"}
+        }
 
     @pytest.mark.parametrize(
         "key", ["Parser#call", "Parser#call/squish:L2", "a·b", "a/b/c", "x" * 255]
@@ -324,25 +349,41 @@ class TestValidation:
         with with_context(workload={"key": key}):
             assert snapshot()["workload"]["key"] == key
 
-    def test_description_too_long(self):
-        with pytest.raises(ValueError, match="description"):
-            with_context(workload={"key": "W", "description": "d" * 1001})
+    def test_description_too_long_drops_the_workload(self):
+        assert (
+            _declared_inside(workload={"key": "W", "description": "d" * 1001}) is None
+        )
 
-    def test_non_string_reporter(self):
+    def test_mapping_that_raises_on_access_is_dropped(self):
+        from collections.abc import Mapping
+
+        class Hostile(Mapping):
+            def __getitem__(self, key):
+                raise RuntimeError("boom")
+
+            def get(self, key, default=None):
+                raise RuntimeError("boom")
+
+            def __iter__(self):
+                return iter(())
+
+            def __len__(self):
+                return 0
+
+        assert _declared_inside(workload=Hostile()) is None
+
+    def test_non_string_reporter_still_raises(self):
         with pytest.raises(ValueError, match="reporter"):
             with_context(reporter=5)
 
-    def test_blank_reporter(self):
+    def test_blank_reporter_still_raises(self):
         with pytest.raises(ValueError, match="reporter"):
             with_context(reporter=" ")
 
-    def test_template_key_without_workload_fails_on_entry(self):
-        scope = with_context(template={"key": "t"})
-        ran = []
-        with pytest.raises(ValueError, match="workload"):
-            with scope:
-                ran.append(True)
-        assert ran == []
+    def test_template_key_without_workload_is_dropped_on_entry(self):
+        assert _declared_inside(reporter="r", template={"key": "t"}) == {
+            "reporter": "r"
+        }
 
     def test_template_id_needs_no_workload(self):
         with with_context(template={"id": "t1"}):
@@ -353,16 +394,198 @@ class TestValidation:
             with with_context(template={"key": "t"}):
                 assert snapshot()["template"] == {"key": "t"}
 
-    def test_decorated_function_not_run_on_invalid_context(self):
+    def test_decorated_function_still_runs_on_invalid_context(self):
         ran = []
 
         @with_context(template={"key": "t"})
         def run():
-            ran.append(True)
+            ran.append(snapshot())
+            return "result"
 
-        with pytest.raises(ValueError):
-            run()
-        assert ran == []
+        assert run() == "result"
+        assert ran == [None]
+
+
+class TestInvalidDeclarationsNeverRaise:
+    def test_invalid_workload_only_keeps_valid_template_id(self):
+        assert _declared_inside(
+            workload={"key": " bad "}, template={"id": "t1", "name": "N"}
+        ) == {"template": {"id": "t1", "name": "N"}}
+
+    def test_invalid_workload_drops_dependent_template_key(self):
+        assert _declared_inside(workload={"key": "//"}, template={"key": "t"}) is None
+
+    def test_invalid_template_only_keeps_valid_workload(self):
+        assert _declared_inside(
+            workload={"key": "W", "name": "Name"}, template={"key": "t//x"}
+        ) == {"workload": {"key": "W", "name": "Name"}}
+
+    def test_both_invalid_declares_nothing_but_the_reporter(self):
+        assert _declared_inside(
+            reporter="app", workload={"key": "x" * 256}, template={"key": "t "}
+        ) == {"reporter": "app"}
+
+    def test_invalid_inner_workload_clears_outer_workload_and_template(self):
+        with with_context(workload={"key": "A"}, template={"key": "A/t"}):
+            with with_context(workload={"key": "bad//key"}):
+                assert snapshot() is None
+            assert snapshot() == {
+                "workload": {"key": "A"},
+                "template": {"key": "A/t"},
+            }
+        assert snapshot() is None
+
+    def test_invalid_inner_workload_keeps_inner_template_id(self):
+        with with_context(workload={"key": "A"}, template={"key": "A/t"}):
+            with with_context(workload={"key": " "}, template={"id": "t9"}):
+                assert snapshot() == {"template": {"id": "t9"}}
+
+    def test_invalid_inner_template_clears_outer_template_keeps_workload(self):
+        with with_context(workload={"key": "A"}, template={"key": "A/t"}):
+            with with_context(template={"key": "bad//"}):
+                assert snapshot() == {"workload": {"key": "A"}}
+            assert snapshot()["template"] == {"key": "A/t"}
+
+    def test_valid_inner_replaces_outer_as_a_whole(self):
+        with with_context(workload={"key": "bad//"}):
+            with with_context(workload={"key": "B"}):
+                assert snapshot() == {"workload": {"key": "B"}}
+
+    def test_invalid_outer_does_not_hide_valid_inner_template_id(self):
+        with with_context(workload={"key": "bad//"}):
+            with with_context(template={"id": "t1"}):
+                assert snapshot() == {"template": {"id": "t1"}}
+
+    def test_block_restores_state_after_dropped_declaration(self):
+        with with_context(reporter="outer"):
+            with with_context(workload={"key": "bad//"}):
+                pass
+            assert snapshot() == {"reporter": "outer"}
+        assert snapshot() is None
+
+    def test_exception_in_body_still_propagates(self):
+        with pytest.raises(RuntimeError, match="boom"):
+            with with_context(workload={"key": "bad//"}):
+                raise RuntimeError("boom")
+        assert snapshot() is None
+
+    def test_decorator_forms_all_run_the_body(self):
+        bad = {"workload": {"key": " bad"}, "template": {"key": "t"}}
+        seen = []
+
+        @with_context(**bad)
+        def plain():
+            seen.append(snapshot())
+            return "plain"
+
+        @with_context(**bad)
+        async def coro():
+            seen.append(snapshot())
+            return "coro"
+
+        @with_context(**bad)
+        def gen():
+            seen.append(snapshot())
+            yield 1
+            return "gen"
+
+        @with_context(**bad)
+        async def agen():
+            seen.append(snapshot())
+            yield 2
+
+        async def drive():
+            assert await coro() == "coro"
+            assert [item async for item in agen()] == [2]
+
+        assert plain() == "plain"
+        assert list(gen()) == [1]
+        asyncio.run(drive())
+        assert seen == [None, None, None, None]
+
+    def test_decorator_keeps_the_valid_declaration(self):
+        @with_context(workload={"key": "W"}, template={"key": "bad//"})
+        def run():
+            return snapshot()
+
+        assert run() == {"workload": {"key": "W"}}
+
+    @pytest.mark.asyncio
+    async def test_async_context_and_tasks(self):
+        async def body():
+            await asyncio.sleep(0)
+            return snapshot()
+
+        with with_context(workload={"key": "bad//"}, template={"id": "t1"}):
+            assert await body() == {"template": {"id": "t1"}}
+            assert await asyncio.create_task(body()) == {"template": {"id": "t1"}}
+            assert await asyncio.to_thread(snapshot) == {"template": {"id": "t1"}}
+        assert snapshot() is None
+
+    @pytest.mark.asyncio
+    async def test_async_nested_invalid_clears_outer(self):
+        async def inner():
+            with with_context(workload={"key": " bad"}):
+                await asyncio.sleep(0)
+                return snapshot()
+
+        with with_context(workload={"key": "A"}):
+            assert await inner() is None
+            assert snapshot() == {"workload": {"key": "A"}}
+
+    def test_never_raises_for_wild_input(self):
+        for bad in (object(), 0, b"x", [], {"key": object()}, {"id": object()}):
+            with with_context(workload=bad, template=bad):
+                pass
+        assert snapshot() is None
+
+
+class TestInvalidDeclarationWarning:
+    def _warnings(self, caplog):
+        return [
+            r
+            for r in caplog.records
+            if r.name == "coolhand.declared_context" and "ignored" in r.getMessage()
+        ]
+
+    def test_warns_once_per_process_per_kind(self, caplog):
+        with caplog.at_level(logging.WARNING, logger="coolhand.declared_context"):
+            for _ in range(3):
+                _declared_inside(workload={"key": "bad//"})
+            _declared_inside(workload={"key": " bad"}, template={"key": "t "})
+            _declared_inside(workload={"key": "W"}, template={"key": "t//"})
+        messages = [r.getMessage() for r in self._warnings(caplog)]
+        assert len(messages) == 2
+        assert messages[0].startswith("with_context: workload declaration ignored")
+        assert messages[1].startswith("with_context: template declaration ignored")
+
+    def test_orphan_template_key_warns_once_under_template(self, caplog):
+        with caplog.at_level(logging.WARNING, logger="coolhand.declared_context"):
+            for _ in range(3):
+                _declared_inside(template={"key": "t"})
+        (record,) = self._warnings(caplog)
+        assert "needs a workload" in record.getMessage()
+
+    def test_decorator_entered_repeatedly_warns_once(self, caplog):
+        @with_context(workload={"key": "bad//"})
+        def run():
+            return 1
+
+        with caplog.at_level(logging.WARNING, logger="coolhand.declared_context"):
+            assert [run(), run(), run()] == [1, 1, 1]
+        assert len(self._warnings(caplog)) == 1
+
+    def test_warning_never_contains_the_raw_value(self, caplog):
+        secret = "user-supplied-secret-value//"
+        with caplog.at_level(logging.WARNING, logger="coolhand.declared_context"):
+            _declared_inside(workload={"key": secret})
+        assert self._warnings(caplog)
+        assert "user-supplied-secret-value" not in caplog.text
+
+    def test_valid_declarations_do_not_warn(self, caplog):
+        with caplog.at_level(logging.WARNING, logger="coolhand.declared_context"):
+            _declared_inside(workload={"key": "W"}, template={"key": "W/t"})
+        assert not caplog.records
 
 
 def _delivered_payloads(client, opener):
@@ -574,6 +797,116 @@ class TestPayload:
             httpx.Client(transport=httpx.MockTransport(_ok)).post(LLM_URL, json={})
         assert len(_delivered_payloads(client, opener)) == 1
         response.read.assert_called_once()
+
+
+class TestInvalidDeclarationOnTheWire:
+    """The wrapped call still runs and is captured; only the valid part is declared."""
+
+    def test_invalid_workload_sends_the_valid_template_id(
+        self, client_and_opener, patched_httpx
+    ):
+        client, opener, _ = client_and_opener
+        with with_context(
+            reporter="app", workload={"key": "bad//key"}, template={"id": "t1"}
+        ):
+            response = httpx.Client(transport=httpx.MockTransport(_ok)).post(
+                LLM_URL, json={}
+            )
+        assert response.status_code == 200
+
+        (payload,) = _delivered_payloads(client, opener)
+        assert payload["llm_request_log"]["declared"] == {
+            "reporter": "app",
+            "template": {"id": "t1"},
+        }
+
+    def test_invalid_template_sends_the_valid_workload(
+        self, client_and_opener, patched_httpx
+    ):
+        client, opener, _ = client_and_opener
+        with with_context(workload={"key": "W"}, template={"key": " bad"}):
+            response = httpx.Client(transport=httpx.MockTransport(_ok)).post(
+                LLM_URL, json={}
+            )
+        assert response.status_code == 200
+
+        (payload,) = _delivered_payloads(client, opener)
+        assert payload["llm_request_log"]["declared"] == {"workload": {"key": "W"}}
+
+    def test_both_invalid_sends_the_call_undeclared(
+        self, client_and_opener, patched_httpx
+    ):
+        client, opener, _ = client_and_opener
+        with with_context(workload={"key": "x" * 300}, template={"key": "t//"}):
+            response = httpx.Client(transport=httpx.MockTransport(_ok)).post(
+                LLM_URL, json={}
+            )
+        assert response.status_code == 200
+
+        (payload,) = _delivered_payloads(client, opener)
+        assert "declared" not in payload["llm_request_log"]
+
+    def test_invalid_inner_block_does_not_leak_the_outer_workload(
+        self, client_and_opener, patched_httpx
+    ):
+        client, opener, _ = client_and_opener
+        http = httpx.Client(transport=httpx.MockTransport(_ok))
+        with with_context(workload={"key": "outer"}):
+            with with_context(workload={"key": "bad//"}):
+                http.post(LLM_URL, json={})
+            http.post(LLM_URL, json={})
+
+        payloads = _delivered_payloads(client, opener)
+        assert [p["llm_request_log"].get("declared") for p in payloads] == [
+            None,
+            {"workload": {"key": "outer"}},
+        ]
+
+    def test_decorated_function_runs_and_is_captured(
+        self, client_and_opener, patched_httpx
+    ):
+        client, opener, _ = client_and_opener
+        http = httpx.Client(transport=httpx.MockTransport(_ok))
+
+        @with_context(workload={"key": "W"}, template={"key": "bad//"})
+        def call():
+            return http.post(LLM_URL, json={}).status_code
+
+        assert call() == 200
+        (payload,) = _delivered_payloads(client, opener)
+        assert payload["llm_request_log"]["declared"] == {"workload": {"key": "W"}}
+
+    @pytest.mark.asyncio
+    async def test_async_client_with_invalid_workload(
+        self, client_and_opener, patched_httpx
+    ):
+        client, opener, _ = client_and_opener
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_ok)) as http:
+            with with_context(workload={"key": "bad//"}, template={"id": "t1"}):
+                response = await http.post(LLM_URL, json={})
+        assert response.status_code == 200
+
+        (payload,) = _delivered_payloads(client, opener)
+        assert payload["llm_request_log"]["declared"] == {"template": {"id": "t1"}}
+
+    def test_requests_session_with_invalid_template(
+        self, client_and_opener, patched_httpx
+    ):
+        client, opener, _ = client_and_opener
+        session = requests.Session()
+        canned = requests.Response()
+        canned.status_code = 200
+        canned.headers["content-type"] = "application/json"
+        canned._content = b"{}"
+        adapter = MagicMock()
+        adapter.send.return_value = canned
+        session.mount("https://", adapter)
+
+        with with_context(workload={"key": "W"}, template={"key": "t//"}):
+            assert session.post(LLM_URL, json={}).status_code == 200
+
+        (payload,) = _delivered_payloads(client, opener)
+        assert payload["llm_request_log"]["declared"] == {"workload": {"key": "W"}}
 
 
 TAG = {"key": "TicketTriage#call/haiku_is_enough", "arm": "challenger"}

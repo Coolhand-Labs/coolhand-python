@@ -58,6 +58,11 @@ _MAX_EXPERIMENT_ARM_LENGTH = 100
 _INVALID_EXPERIMENT: dict[str, str] = {}
 _warned_invalid_experiment = False
 
+# Marks an invalid workload or template, which clears an enclosing one of its kind.
+_INVALID_IDENTITY: dict[str, str] = {}
+# One warning per process, per kind (see `_drop_identity`).
+_warned_invalid_identity: set[str] = set()
+
 
 def _require_encodable(value: str, label: str) -> None:
     """Reject strings that cannot be encoded as UTF-8, e.g. a lone surrogate."""
@@ -139,6 +144,36 @@ def _clean_identity(kind: str, value: Any, fields: tuple[str, ...]) -> dict[str,
     return cleaned
 
 
+def _drop_identity(kind: str, reason: str) -> dict[str, str]:
+    """Warn once per process and kind that a declaration is dropped; return the marker.
+
+    Only the validation message is logged, never the offending value, which may be
+    derived from user input.
+    """
+    if kind not in _warned_invalid_identity:
+        _warned_invalid_identity.add(kind)
+        logger.warning(
+            "with_context: %s declaration ignored (%s); the call runs without it. "
+            "Later invalid %s declarations are dropped without a warning.",
+            kind,
+            reason[:200],
+            kind,
+        )
+    return _INVALID_IDENTITY
+
+
+def _declare_identity(kind: str, value: Any, fields: tuple[str, ...]) -> dict[str, str]:
+    """The `workload`/`template` to declare, or `_INVALID_IDENTITY`. Never raises.
+
+    The explicit `WorkloadService.upsert` / `TemplateService.upsert` calls keep raising
+    `ValueError`; this ambient path must not, because it sits in the host's LLM call.
+    """
+    try:
+        return _clean_identity(kind, value, fields)
+    except Exception as exc:  # a bad declaration must never break the caller
+        return _drop_identity(kind, str(exc))
+
+
 def optional_reporter(reporter: Any, label: str = "reporter") -> str | None:
     """Like `optional_text`, and also rejects blank (whitespace-only) text."""
     text = optional_text(reporter, label)
@@ -158,13 +193,18 @@ def _experiment_key_like(value: Any, max_length: int) -> TypeGuard[str]:
 def _clean_experiment(value: Any) -> dict[str, str]:
     """The experiment tag to declare, or `_INVALID_EXPERIMENT`.
 
-    Unlike a bad workload or template, a bad tag never raises: it is dropped, with one
-    warning per process, so it can't break the caller's LLM call or flood its logs when
-    every call is wrapped.
+    A bad tag never raises: it is dropped, with one warning per process, so it can't
+    break the caller's LLM call or flood its logs when every call is wrapped. A bad
+    workload or template is handled the same way (see `_declare_identity`).
     """
     global _warned_invalid_experiment
     if isinstance(value, Mapping):
-        key, arm, fingerprint = (value.get(f) for f in ("key", "arm", "fingerprint"))
+        try:
+            key, arm, fingerprint = (
+                value.get(f) for f in ("key", "arm", "fingerprint")
+            )
+        except Exception:  # a Mapping whose lookup raises is an invalid tag
+            key = arm = fingerprint = None
         fingerprint_ok = fingerprint is None or (
             isinstance(fingerprint, str)
             and _FINGERPRINT_RE.fullmatch(fingerprint) is not None
@@ -210,13 +250,18 @@ class _Scope:
         merged: dict[str, Any] = dict(_declared.get() or {})
         if self._reporter is not None:
             merged["reporter"] = self._reporter
-        if self._workload is not None:
+        if self._workload is _INVALID_IDENTITY:
+            # So this block's calls are never attributed to the outer workload.
+            merged.pop("workload", None)
+        elif self._workload is not None:
             merged["workload"] = dict(self._workload)
-            if self._template is None:
-                # The outer template belongs to the outer workload; pairing it with
-                # this one would attribute the call to a template of another workload.
-                merged.pop("template", None)
-        if self._template is not None:
+        if self._workload is not None and self._template is None:
+            # The outer template belongs to the outer workload; pairing it with
+            # this one would attribute the call to a template of another workload.
+            merged.pop("template", None)
+        if self._template is _INVALID_IDENTITY:
+            merged.pop("template", None)
+        elif self._template is not None:
             merged["template"] = dict(self._template)
         if self._experiment is _INVALID_EXPERIMENT:
             # So this block's calls never count toward the outer arm.
@@ -226,10 +271,14 @@ class _Scope:
 
         template = merged.get("template")
         if template and "id" not in template and "workload" not in merged:
-            raise ValueError(
-                "template.key needs a workload in this or an enclosing "
-                "with_context (a template id does not)"
+            # A template key with no workload is rejected server-side, and the whole
+            # log with it. Drop the template instead (a template id needs no workload).
+            _drop_identity(
+                "template",
+                "a template key needs a workload in this or an enclosing "
+                "with_context (a template id does not)",
             )
+            merged.pop("template")
         return merged
 
     def __enter__(self) -> "_Scope":
@@ -343,10 +392,17 @@ def with_context(
             raised: it is dropped with one warning per process, and clears the
             enclosing tag.
 
+    A malformed `workload`, `template` or `experiment` never raises, because the
+    declaration sits in the host application's call path and must not stop the wrapped
+    LLM call. The invalid declaration is dropped (the other kinds are still declared),
+    with one warning per process and kind, and the call proceeds without it. Like an
+    invalid experiment tag, an invalid `workload` or `template` clears the enclosing
+    one of its kind. A template with a `key` and no `id` that is left with no workload
+    is dropped the same way; a template that has an `id` is kept as given.
+
     Raises:
-        ValueError: At call time (for a malformed workload, template or reporter) or
-            on entering the block (for a template `key` with no workload), before any
-            code inside runs.
+        ValueError: For a malformed `reporter` (not a string, or blank) only, at call
+            time and before any code inside runs.
 
     Example:
         >>> with with_context(
@@ -358,10 +414,10 @@ def with_context(
     """
     return _Scope(
         optional_reporter(reporter),
-        _clean_identity("workload", workload, _WORKLOAD_TEXT_FIELDS)
+        _declare_identity("workload", workload, _WORKLOAD_TEXT_FIELDS)
         if workload is not None
         else None,
-        _clean_identity("template", template, _TEMPLATE_TEXT_FIELDS)
+        _declare_identity("template", template, _TEMPLATE_TEXT_FIELDS)
         if template is not None
         else None,
         _clean_experiment(experiment) if experiment is not None else None,

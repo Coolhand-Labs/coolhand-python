@@ -1162,7 +1162,9 @@ class ExperimentChallenger(TypedDict, total=False):
     settings: dict[str, Any]  # The challenger's own configuration
 
 
-# Squishling's experiment reports, sent through `Coolhand.experiments` exactly as given.
+# Squishling's experiment reports, sent through `Coolhand.experiments` as given, except
+# that credentials in their free-form parts (`challenger`, `hypothesis`, `facts`, ...)
+# are masked first.
 # Field rules are in the API definition (`POST /api/v2/experiment_events`).
 
 

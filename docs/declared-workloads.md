@@ -90,19 +90,45 @@ with with_context(reporter="app", workload={"key": "A"}, template={"key": "A/t"}
 
 ### Validation
 
-`with_context` validates before your code runs, never inside the host's LLM call, and
-raises `ValueError` for:
+`with_context` **never raises** for an invalid `workload` or `template`. The declaration
+sits in your application's call path, often built from user input, and must not be able
+to stop the LLM call it wraps. An invalid declaration is **dropped**, the first one in a
+process (per kind: workload, template) logs one warning from the
+`coolhand.declared_context` logger, later ones are dropped quietly, and the call runs
+undeclared. The warning gives the reason, never the offending value.
 
-- a `workload` or `template` that is not a mapping, or has neither `id` nor `key` (a
-  blank or whitespace `id` counts as not given);
-- a `key` over 255 characters, with leading or trailing whitespace, with control or
-  invisible-format characters, with a leading, trailing or doubled `/`, or that is not
-  valid text (such as a lone surrogate). `#`, `:` and `·` are fine;
-- a `description` over 1,000 characters;
-- a template `key` with no workload in this or an enclosing `with_context` (checked when
-  the block is entered).
+A declaration is invalid when:
 
-The server drops a whole log on a bad declaration, so these are caught client-side.
+- a `workload` or `template` is not a mapping, or has neither `id` nor `key` (a blank or
+  whitespace `id` counts as not given);
+- a `key` is over 255 characters, has leading or trailing whitespace, has control or
+  invisible-format characters, has a leading, trailing or doubled `/`, or is not valid
+  text (such as a lone surrogate). `#`, `:` and `·` are fine;
+- a `description` is over 1,000 characters;
+- a template `key` has no workload in this or an enclosing `with_context` (a template
+  `id` needs none).
+
+What "dropped" means:
+
+- Each kind is judged on its own. An invalid `workload` with a valid `template` drops the
+  workload only; an invalid `template` with a valid `workload` drops the template only.
+  The valid one is still sent, except that a template `key` whose workload was dropped
+  has nothing to attach to, so it is dropped too (a template `id` is kept).
+- Nesting mirrors [experiment tags](#experiment-tags): a valid inner `workload` or
+  `template` replaces the outer one as a whole, and an **invalid inner one clears the
+  outer one of its kind**, so the call is never attributed to the outer workload or
+  template by mistake. Clearing the workload also clears the outer template, as any
+  inner workload does.
+- It applies everywhere `with_context` is used: as a context manager in sync and async
+  code, and as a decorator on plain, `async def` and generator functions. A decorator's bad
+  declaration is dropped when the decorator is evaluated, so it cannot break an import.
+
+**Behavior change.** Versions before 0.14.0 raised `ValueError` for all of the
+above. Don't rely on catching it; look for the warning in your logs instead. A bad
+`reporter` (not a string, or blank) still raises `ValueError`, since it is a fixed label
+and not something derived from input. `WorkloadService.upsert` and
+`TemplateService.upsert` are explicit management calls and keep raising `ValueError` for
+bad input.
 
 ### When the context is read
 
@@ -147,9 +173,9 @@ with with_context(
   `arm`: at most 100, each starting with a letter or digit and made of letters, digits
   and `_.:#/?!-`. `fingerprint`: 1-64 lowercase hex characters. `"fingerprint": None`
   counts as not given.
-- Unlike a bad workload or template, a missing or invalid tag never raises: all three
-  fields are dropped and the block still runs. The first invalid tag in a process logs
-  one warning; later ones are dropped quietly.
+- A missing or invalid tag never raises (and neither does a bad workload or template,
+  see [Validation](#validation)): all three fields are dropped and the block still runs.
+  The first invalid tag in a process logs one warning; later ones are dropped quietly.
 - An inner block that sets `experiment` replaces the outer tag as a whole; one that
   doesn't (or passes `None`) inherits it, even if it declares a new workload or template.
   An inner block with an invalid tag clears the outer one, so its calls never count

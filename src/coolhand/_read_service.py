@@ -11,6 +11,7 @@ import http.client
 import json
 import logging
 import os
+import time
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from email.message import Message
@@ -45,6 +46,15 @@ _MAX_PER_PAGE = 100
 
 _MAX_ERROR_BODY_CHARS = 2000
 
+# Upper bounds on what one response may make this process allocate. A hostile or
+# compromised server (or proxy) could otherwise stream an endless body into `read()`.
+# 16 MiB is far above any real payload (a full page of logs with prompts included, or
+# the whole model catalog, is well under 5 MiB). An error body is cut to
+# `_MAX_ERROR_BODY_CHARS` characters anyway, so a few KiB (4 bytes per character covers
+# multi-byte text) is all that is ever read.
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+_MAX_ERROR_READ_BYTES = 4 * _MAX_ERROR_BODY_CHARS
+
 QueryValue = bool | int | float | str | None
 
 
@@ -64,6 +74,77 @@ class CoolhandAPIError(Exception):
     def __init__(self, message: str, status: int | None = None) -> None:
         super().__init__(message)
         self.status = status
+
+
+# Size of each read when a body is read against a deadline.
+_DEADLINE_READ_CHUNK_BYTES = 8192
+
+
+def _clamp_socket_timeout(response: Any, seconds: float) -> None:
+    """Best effort: shorten the timeout of the socket behind `response` to `seconds`, so
+    a single `recv` cannot outlive a deadline by more than a little. Walks `.fp` down
+    to the `BufferedReader` over the socket; an unfamiliar response is left alone."""
+    node = response
+    try:
+        for _ in range(4):
+            sock = getattr(getattr(node, "raw", None), "_sock", None)
+            if sock is not None:
+                sock.settimeout(seconds)
+                return
+            node = getattr(node, "fp", None)
+            if node is None:
+                return
+    except Exception:
+        pass
+
+
+def _read_before_deadline(response: Any, limit: int, deadline: float) -> bytes:
+    """Read up to `limit` bytes in small chunks, raising `TimeoutError` once the
+    monotonic `deadline` has passed.
+
+    `read(n)` on a socket-backed response blocks until all `n` bytes arrive, so a
+    server dripping one byte at a time never trips the per-`recv` socket timeout.
+    `read1` returns after one `recv`, which lets the deadline be checked between
+    bytes; each `recv` is also capped at the time left.
+    """
+    read = getattr(response, "read1", None) or response.read
+    chunks: list[bytes] = []
+    total = 0
+    while total < limit:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("response was not complete by its deadline")
+        _clamp_socket_timeout(response, remaining)
+        chunk: bytes = read(min(_DEADLINE_READ_CHUNK_BYTES, limit - total))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    return b"".join(chunks)
+
+
+def _read_capped(
+    response: Any, label: str, cap: int | None = None, deadline: float | None = None
+) -> bytes:
+    """Read a response body of at most `cap` bytes, raising `CoolhandAPIError` past it.
+
+    `cap` defaults to `MAX_RESPONSE_BYTES`, looked up at call time.
+
+    Reads `cap + 1` bytes, so a body of exactly `cap` succeeds and nothing beyond one
+    extra byte is ever buffered. The message names the limit only: it never echoes any
+    of the body, which could carry the API key.
+
+    With a monotonic `deadline`, the body is read in small chunks and `TimeoutError` is
+    raised if it is not complete by then.
+    """
+    limit = MAX_RESPONSE_BYTES if cap is None else cap
+    if deadline is None:
+        data: bytes = response.read(limit + 1)
+    else:
+        data = _read_before_deadline(response, limit + 1, deadline)
+    if len(data) > limit:
+        raise CoolhandAPIError(f"{label} response exceeded {limit} bytes")
+    return data
 
 
 def _parse_header_int(value: str | None, fallback: int) -> int:
@@ -202,13 +283,27 @@ def _mask_key(text: str, api_key: str) -> str:
     return text
 
 
-def _error_body(error: HTTPError, api_key: str = "") -> str:
-    """Read an error response body for the message, tolerating an unreadable one."""
+def _masked_snippet(text: str, api_key: str) -> str:
+    """Mask the key, *then* cut to the message limit. Cutting first can leave only a
+    prefix of a key that straddles the limit, which the mask would no longer match."""
+    return _mask_key(text, api_key)[:_MAX_ERROR_BODY_CHARS]
+
+
+def _error_body(
+    error: HTTPError, api_key: str = "", deadline: float | None = None
+) -> str:
+    """Read an error response body for the message, tolerating an unreadable one (or,
+    with a monotonic `deadline`, one that is not complete by then)."""
     try:
-        text = error.read().decode("utf-8", errors="replace")[:_MAX_ERROR_BODY_CHARS]
+        # Bounded: only the first `_MAX_ERROR_BODY_CHARS` characters are ever used.
+        if deadline is None:
+            raw = error.read(_MAX_ERROR_READ_BYTES)
+        else:
+            raw = _read_before_deadline(error, _MAX_ERROR_READ_BYTES, deadline)
+        text = raw.decode("utf-8", errors="replace")
     except Exception:
         return ""
-    return _mask_key(text, api_key)
+    return _masked_snippet(text, api_key)
 
 
 def _by_key_url(base_url: str, endpoint: str, key: str, label: str) -> str:
@@ -260,7 +355,7 @@ def _send_json(
     try:
         with opener.open(request, timeout=timeout) as response:
             status = response.status
-            raw = response.read().decode("utf-8")
+            raw = _read_capped(response, label).decode("utf-8")
     except HTTPError as error:
         raise CoolhandAPIError(
             f"{label} request failed ({error.code}): {_error_body(error, api_key)}",
@@ -282,14 +377,14 @@ def _send_json(
     try:
         body = json.loads(raw)
     except (ValueError, RecursionError) as error:
-        snippet = _mask_key(raw[:_MAX_ERROR_BODY_CHARS], api_key)
+        snippet = _masked_snippet(raw, api_key)
         raise CoolhandAPIError(
             f"{label} response was not valid JSON: {snippet}",
             status=status,
         ) from error
     if not isinstance(body, dict):
         raise CoolhandAPIError(
-            f"{label} response was not a JSON object: {raw[:_MAX_ERROR_BODY_CHARS]}",
+            f"{label} response was not a JSON object: {_masked_snippet(raw, api_key)}",
             status=status,
         )
     return status, body
@@ -365,11 +460,21 @@ class ReadService:
         """Get the HTTP timeout, in seconds."""
         return self.config["request_timeout"]
 
-    def _get_json(self, url: str, timeout: float | None = None) -> tuple[Any, Message]:
+    def _get_json(
+        self, url: str, timeout: float | None = None, *, deadline: float | None = None
+    ) -> tuple[Any, Message]:
         """GET `url` and parse the JSON body, raising `CoolhandAPIError` on failure.
 
-        `timeout` overrides the configured request timeout for this call.
+        `timeout` overrides the configured request timeout for this call. `deadline`, a
+        `time.monotonic()` value, bounds the whole body read (success or error body): a
+        server that keeps dripping bytes inside `timeout` is cut off once it passes.
+        It does not bound DNS, connecting or the response headers, only each of those
+        operations' own `timeout`.
         """
+        if deadline is not None and deadline <= time.monotonic():
+            raise CoolhandAPIError(
+                f"{self._resource_label} request failed: deadline exceeded"
+            )
         sends_key = bool(self.api_key) or not self._keyless
         headers = _json_headers(self.api_key if sends_key else None, with_body=False)
         request = Request(url=url, headers=headers, method="GET")
@@ -378,12 +483,14 @@ class ReadService:
             with self._opener.open(
                 request, timeout=self.timeout if timeout is None else timeout
             ) as response:
-                raw = response.read().decode("utf-8")
+                raw = _read_capped(
+                    response, self._resource_label, deadline=deadline
+                ).decode("utf-8")
                 response_headers = response.headers
         except HTTPError as error:
             raise CoolhandAPIError(
                 f"{self._resource_label} request failed ({error.code}): "
-                f"{_error_body(error, self.api_key)}",
+                f"{_error_body(error, self.api_key, deadline)}",
                 status=error.code,
             ) from error
         except URLError as error:
@@ -408,7 +515,7 @@ class ReadService:
         except (ValueError, RecursionError) as error:
             raise CoolhandAPIError(
                 f"{self._resource_label} response was not valid JSON: "
-                f"{_mask_key(raw[:_MAX_ERROR_BODY_CHARS], self.api_key)}"
+                f"{_masked_snippet(raw, self.api_key)}"
             ) from error
 
     def _get_json_array(self, url: str, what: str) -> tuple[list[Any], Message]:
@@ -417,19 +524,24 @@ class ReadService:
         if not isinstance(body, list):
             raise CoolhandAPIError(
                 f"{what} response was not a JSON array: "
-                f"{_mask_key(str(body)[:_MAX_ERROR_BODY_CHARS], self.api_key)}"
+                f"{_masked_snippet(str(body), self.api_key)}"
             )
         return body, headers
 
     def _get_json_object(
-        self, url: str, what: str, timeout: float | None = None
+        self,
+        url: str,
+        what: str,
+        timeout: float | None = None,
+        *,
+        deadline: float | None = None,
     ) -> tuple[dict[str, Any], Message]:
         """`_get_json` for a show endpoint; `what` names it in the error message."""
-        body, headers = self._get_json(url, timeout)
+        body, headers = self._get_json(url, timeout, deadline=deadline)
         if not isinstance(body, dict):
             raise CoolhandAPIError(
                 f"{what} response was not a JSON object: "
-                f"{_mask_key(str(body)[:_MAX_ERROR_BODY_CHARS], self.api_key)}"
+                f"{_masked_snippet(str(body), self.api_key)}"
             )
         return body, headers
 

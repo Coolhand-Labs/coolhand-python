@@ -572,7 +572,7 @@ class TestErrorHandling:
 
     def test_an_unreadable_error_body_still_reports_the_status(self):
         error = http_error(500, "{}")
-        error.read = lambda: (_ for _ in ()).throw(OSError("stream closed"))
+        error.read = lambda amt=None: (_ for _ in ()).throw(OSError("stream closed"))
         service = build_service(error=error)
 
         with pytest.raises(CoolhandAPIError) as excinfo:

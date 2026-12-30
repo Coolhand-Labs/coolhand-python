@@ -2,10 +2,13 @@
 
 import copy
 import json
+import logging
 import os
+import socket
 import threading
 import time
 from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import URLError
 
 import pytest
@@ -721,7 +724,8 @@ class TestExperimentStatus:
         for thread in waiters:
             thread.start()
         (entry,) = entries
-        assert wait_until(lambda: entry.done.waiting == 4)
+        # The owner waits on its own fetch thread too.
+        assert wait_until(lambda: entry.done.waiting == 5)
         release.set()
         for thread in [owner, *waiters]:
             thread.join(5)
@@ -729,28 +733,91 @@ class TestExperimentStatus:
         assert service._opener.calls == 1
         assert results == [STATUS] * 5
 
-    def test_a_caller_stops_waiting_on_a_stuck_request(self, monkeypatch):
-        entries = record_status_entries(monkeypatch, answer_wait=False)
+    def test_a_stuck_request_ends_at_the_deadline_and_is_never_doubled(
+        self, monkeypatch, caplog
+    ):
+        monkeypatch.setattr(module, "_FAILED_STATUS_CACHE_SECONDS", 0.3)
         started, release = threading.Event(), threading.Event()
 
         def answer(_request):
             started.set()
-            release.wait(5)
+            release.wait(10)
             return FakeResponse(STATUS)
 
-        service = build_service()
+        service = build_service(request_timeout=0.2)
         service._opener = CountingOpener(answer)
-        owner = threading.Thread(target=service.experiment_status, args=("k",))
-        owner.start()
         try:
-            assert started.wait(5)
+            with caplog.at_level(logging.WARNING):
+                began = time.monotonic()
+                assert service.experiment_status("k") is None
+                assert time.monotonic() - began < 3
+            assert started.is_set()
+            assert caplog.text.count("timed out after 0.2s") == 1
+            # The failure is cached...
             assert service.experiment_status("k") is None
-            (entry,) = entries
-            assert entry.done.timeouts == [module._STATUS_TIMEOUT_SECONDS + 1]
+            assert service._opener.calls == 1
+            # ...and once that lapses the hung fetch is still running, so no second.
+            time.sleep(0.4)
+            assert service.experiment_status("k") is None
+            assert service._opener.calls == 1
+            assert caplog.text.count("timed out") == 1
         finally:
             release.set()
-            owner.join(5)
-        assert service._opener.calls == 1
+        assert wait_until(lambda: not service._status_inflight)
+        # Once it ends the key can be asked again.
+        service._opener = CountingOpener(lambda _r: FakeResponse(STATUS))
+        time.sleep(0.4)
+        assert service.experiment_status("k") == STATUS
+
+    def test_a_late_answer_does_not_replace_the_timed_out_one(self):
+        release = threading.Event()
+        service = build_service(request_timeout=0.2)
+        service._opener = CountingOpener(
+            lambda _r: (release.wait(10), FakeResponse(STATUS))[1]
+        )
+        assert service.experiment_status("k") is None
+        release.set()
+        assert wait_until(lambda: not service._status_inflight)
+        assert service.experiment_status("k") is None
+
+    def test_waiters_stop_at_the_same_deadline(self, monkeypatch):
+        release = threading.Event()
+        service = build_service(request_timeout=0.3)
+        service._opener = CountingOpener(
+            lambda _r: (release.wait(10), FakeResponse(STATUS))[1]
+        )
+        results = []
+        threads = [
+            threading.Thread(
+                target=lambda: results.append(service.experiment_status("k"))
+            )
+            for _ in range(4)
+        ]
+        began = time.monotonic()
+        try:
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(5)
+            assert results == [None] * 4
+            assert time.monotonic() - began < 3
+            assert service._opener.calls == 1
+        finally:
+            release.set()
+
+    def test_no_new_fetch_once_too_many_are_hung(self, monkeypatch):
+        monkeypatch.setattr(module, "_MAX_STATUS_FETCHES", 2)
+        release = threading.Event()
+        service = build_service(request_timeout=0.1)
+        service._opener = CountingOpener(
+            lambda _r: (release.wait(10), FakeResponse(STATUS))[1]
+        )
+        try:
+            for key in ("a", "b", "c"):
+                assert service.experiment_status(key) is None
+            assert service._opener.calls == 2
+        finally:
+            release.set()
 
     def test_an_interrupted_fetch_is_not_cached(self):
         class Interrupted(BaseException):
@@ -764,10 +831,37 @@ class TestExperimentStatus:
         service = build_service()
         service._opener = CountingOpener(answer)
 
-        with pytest.raises(Interrupted):
-            service.experiment_status("k")
+        assert service.experiment_status("k") is None
         assert service.experiment_status("k") == STATUS
         assert service._opener.calls == 2
+
+    def test_an_interrupted_wait_leaves_the_fetch_to_finish_and_cache(
+        self, monkeypatch
+    ):
+        release = threading.Event()
+        service = build_service()
+        service._opener = CountingOpener(
+            lambda _r: (release.wait(10), FakeResponse(STATUS))[1]
+        )
+
+        class Interrupted(BaseException):
+            pass
+
+        def interrupt(_self, timeout=None):
+            raise Interrupted()
+
+        entries = record_status_entries(monkeypatch)
+        with monkeypatch.context() as patch:
+            patch.setattr(CountingEvent, "wait", interrupt)
+            with pytest.raises(Interrupted):
+                service.experiment_status("k")
+        (entry,) = entries
+        assert entry.expires_at > 0.0
+        release.set()
+        assert wait_until(entry.done.is_set)
+        # The healthy answer was not thrown away: no second request.
+        assert service.experiment_status("k") == STATUS
+        assert service._opener.calls == 1
 
     @pytest.mark.skipif(not hasattr(os, "fork"), reason="requires os.fork")
     # Forking from a multi-threaded pytest process is the scenario under test.
@@ -793,6 +887,290 @@ class TestExperimentStatus:
 
         assert os.waitstatus_to_exitcode(status) == 0
         assert "k" in service._status_cache
+
+
+class SlowServer:
+    """A real local HTTP server that drips its answer, or never sends one.
+
+    Modes: `fast` (the answer at once), `drip` (the answer a byte per `interval`),
+    `endless` (a body that never completes, a byte per `interval`), `error_drip` (the
+    same under a 500), `header_drip` (the response headers never complete) and
+    `silent` (nothing at all).
+    """
+
+    def __init__(self, mode, interval=0.1, body=None):
+        self.mode = mode
+        self.requests = 0
+        self.stop = threading.Event()
+        outer = self
+        answer = json.dumps(STATUS if body is None else body).encode()
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def drip(self, payload):
+                try:
+                    for index in range(len(payload)):
+                        if outer.mode != "fast" and outer.stop.wait(outer.interval):
+                            return
+                        self.wfile.write(payload[index : index + 1])
+                        self.wfile.flush()
+                except OSError:
+                    pass
+
+            def do_GET(self):
+                outer.requests += 1
+                if outer.mode == "silent":
+                    outer.stop.wait(30)
+                    return
+                if outer.mode == "header_drip":
+                    self.wfile.write(b"HTTP/1.0 200 OK\r\nX-Pad: ")
+                    self.drip(b"a" * 100000)
+                    return
+                if outer.mode in ("endless", "error_drip"):
+                    self.send_response(200 if outer.mode == "endless" else 500)
+                    self.send_header("Content-Length", "100000")
+                    self.end_headers()
+                    self.drip(b" " * 100000)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(answer)))
+                self.end_headers()
+                self.drip(answer)
+
+        self.interval = interval
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.httpd.daemon_threads = True
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+
+    @property
+    def url(self):
+        return f"http://127.0.0.1:{self.httpd.server_address[1]}"
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.stop.set()
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(5)
+
+
+@pytest.fixture(params=["drip", "silent"])
+def slow_server(request):
+    with SlowServer(request.param) as server:
+        yield server
+
+
+@pytest.fixture
+def drip_server():
+    with SlowServer("drip") as server:
+        yield server
+
+
+def status_threads():
+    return [
+        thread
+        for thread in threading.enumerate()
+        if thread.name == "coolhand-experiment-status"
+    ]
+
+
+@pytest.fixture(autouse=True)
+def no_fetch_threads_left_behind():
+    """Fetch slots are process-wide, so a test must not leak them into the next."""
+    yield
+    wait_until(lambda: module._active_status_fetches == 0, timeout=5)
+
+
+class TestExperimentStatusDeadline:
+    """`experiment_status` against a real socket: a total deadline, not per-read."""
+
+    def make(self, server, timeout=0.5):
+        return ExperimentService(
+            api_key="test-private-key", base_url=server.url, request_timeout=timeout
+        )
+
+    def test_a_slow_server_cannot_hold_the_caller_past_the_deadline(self, slow_server):
+        # The drip server sends a byte every 0.1s: no read ever times out, but the
+        # answer would take far longer than the 0.5s deadline.
+        service = self.make(slow_server)
+        began = time.perf_counter()
+        assert service.experiment_status("drip") is None
+        assert 0.4 <= time.perf_counter() - began < 3
+
+    def test_concurrent_callers_share_one_request_and_all_stop_at_the_deadline(
+        self, slow_server
+    ):
+        service = self.make(slow_server)
+        results = []
+        threads = [
+            threading.Thread(
+                target=lambda: results.append(service.experiment_status("drip"))
+            )
+            for _ in range(5)
+        ]
+        began = time.perf_counter()
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+        assert results == [None] * 5
+        assert time.perf_counter() - began < 3
+        assert slow_server.requests == 1
+
+    @pytest.mark.parametrize("mode", ["drip", "endless", "error_drip", "silent"])
+    def test_the_fetch_thread_ends_itself_shortly_after_the_deadline(self, mode):
+        with SlowServer(mode) as server:
+            service = self.make(server, timeout=0.4)
+            began = time.perf_counter()
+            assert service.experiment_status("k") is None
+            # The server is still dripping (or silent), yet the thread is on its way
+            # out: nothing here stops the server until the `with` block ends.
+            assert wait_until(lambda: not status_threads(), timeout=5)
+            assert time.perf_counter() - began < 3
+            assert service._status_inflight == {}
+            assert module._active_status_fetches == 0
+            assert not server.stop.is_set()
+
+    def test_a_single_recv_cannot_outlive_the_deadline(self):
+        # A byte immediately, then one a second: with the socket timeout alone the
+        # last recv would run to 1.0 + 1.5s; it is cut to the time left instead.
+        with SlowServer("endless", interval=1.0) as server:
+            service = self.make(server, timeout=1.5)
+            began = time.perf_counter()
+            assert service.experiment_status("k") is None
+            assert wait_until(lambda: not status_threads(), timeout=5)
+            assert time.perf_counter() - began < 2.2
+
+    def test_dripping_keys_do_not_use_up_the_fetch_slots(self):
+        with SlowServer("endless") as dripping, SlowServer("fast") as healthy:
+            service = self.make(dripping, timeout=0.3)
+            results = []
+
+            def ask(key):
+                results.append(service.experiment_status(key))
+
+            threads = [
+                threading.Thread(target=ask, args=(f"drip-{index}",))
+                for index in range(20)
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(10)
+            assert results == [None] * 20
+            assert 0 < dripping.requests <= module._MAX_STATUS_FETCHES
+
+            # Their deadline has passed, so the fetches end and free their slots...
+            assert wait_until(lambda: not status_threads(), timeout=5)
+            assert module._active_status_fetches == 0
+            # ...and a fresh key against a healthy server answers.
+            service.config["base_url"] = healthy.url
+            assert service.experiment_status("fresh") == STATUS
+
+    def test_a_hung_fetch_is_not_repeated_for_the_same_key(self, monkeypatch):
+        # Response headers dripped inside the socket timeout are the one slow read
+        # the deadline cannot cut short, so this fetch stays running until the
+        # server gives up.
+        with SlowServer("header_drip") as server:
+            monkeypatch.setattr(module, "_FAILED_STATUS_CACHE_SECONDS", 0.2)
+            service = self.make(server, timeout=0.3)
+            assert service.experiment_status("k") is None
+            time.sleep(0.3)  # the cached failure has lapsed; the fetch is still running
+            for _ in range(3):
+                assert service.experiment_status("k") is None
+                time.sleep(0.3)
+            assert server.requests == 1
+            assert list(service._status_inflight) == ["k"]
+            (thread,) = status_threads()
+            assert thread.daemon
+            server.stop.set()
+            thread.join(5)
+            assert not thread.is_alive()
+            assert service._status_inflight == {}
+
+    def test_a_server_that_answers_in_time_still_works(self):
+        with SlowServer("fast") as server:
+            service = self.make(server, timeout=2)
+            assert service.experiment_status(STATUS["key"]) == STATUS
+            assert service.experiment_status(STATUS["key"]) == STATUS
+            assert server.requests == 1
+            assert service._status_inflight == {}
+            assert module._active_status_fetches == 0
+
+    def test_a_body_spanning_many_chunks_is_read_whole(self):
+        revisions = [
+            {
+                "fingerprint": f"fingerprint-{index:04d}",
+                "status": "running",
+                "traffic_percent": 50,
+                "registered_at": "2026-01-01T00:00:00Z",
+                "ended_at": None,
+            }
+            for index in range(300)
+        ]
+        body = {**STATUS, "revisions": revisions}
+        with SlowServer("fast", body=body) as server:
+            assert len(json.dumps(body)) > 3 * 8192
+            result = self.make(server, timeout=2).experiment_status("k")
+            assert result == {**STATUS, "revisions": revisions}
+
+    def test_an_error_status_is_still_none_and_the_thread_ends(self):
+        with SlowServer("error_drip", interval=0.001) as server:
+            service = self.make(server, timeout=2)
+            assert service.experiment_status("k") is None
+            assert wait_until(lambda: not status_threads(), timeout=5)
+
+    def test_the_fetch_slots_are_shared_by_every_service(self, monkeypatch):
+        monkeypatch.setattr(module, "_MAX_STATUS_FETCHES", 2)
+        release = threading.Event()
+        first, second = build_service(request_timeout=0.1), build_service()
+        first._opener = CountingOpener(
+            lambda _r: (release.wait(10), FakeResponse(STATUS))[1]
+        )
+        second._opener = CountingOpener(lambda _r: FakeResponse(STATUS))
+        try:
+            assert first.experiment_status("a") is None
+            assert first.experiment_status("b") is None
+            # The cap is the process's, not the first service's.
+            assert second.experiment_status("c") is None
+            assert second._opener.calls == 0
+        finally:
+            release.set()
+        assert wait_until(lambda: module._active_status_fetches == 0)
+        assert second.experiment_status("d") == STATUS
+
+    @pytest.mark.asyncio
+    async def test_the_async_variant_has_the_same_deadline_on_a_real_socket(
+        self, slow_server
+    ):
+        service = self.make(slow_server)
+        began = time.perf_counter()
+        assert await service.aexperiment_status("drip") is None
+        assert time.perf_counter() - began < 3
+
+    def test_a_hung_dns_lookup_cannot_hold_the_caller(self, monkeypatch):
+        release = threading.Event()
+        monkeypatch.setattr(
+            socket, "getaddrinfo", lambda *args, **kwargs: release.wait(10)
+        )
+        service = ExperimentService(
+            api_key="test-private-key",
+            base_url="https://hung.invalid",
+            request_timeout=0.3,
+        )
+        try:
+            began = time.perf_counter()
+            assert service.experiment_status("k") is None
+            assert time.perf_counter() - began < 3
+            assert list(service._status_inflight) == ["k"]
+        finally:
+            release.set()
 
     @pytest.mark.asyncio
     async def test_async_variant(self):
